@@ -1,0 +1,9 @@
+node_modules/
+client/node_modules/
+client/dist/
+data/
+.env
+*.db
+*.db-wal
+*.db-shm
+npm-debug.log*
