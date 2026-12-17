@@ -9,26 +9,32 @@ import {
   selectTenQuestions,
 } from './quizEngine.js';
 
-function createPracticeAnswerSlot(db, { practiceAttemptId, questionId, questionIndex, startedAt, durationSeconds }) {
+async function createPracticeAnswerSlot(db, { practiceAttemptId, questionId, questionIndex, startedAt, durationSeconds }) {
   const optionOrder = secureShuffle(['A', 'B', 'C', 'D']);
   const deadlineAt = startedAt + durationSeconds * 1000;
-  db.prepare(`
-    INSERT INTO practice_answers (
+  await db.run(
+    `INSERT INTO practice_answers (
       practice_attempt_id, question_id, question_index, option_order_json,
       status, question_started_at, question_deadline_at
-    ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?)
-  `).run(practiceAttemptId, questionId, questionIndex, JSON.stringify(optionOrder), startedAt, deadlineAt);
+    ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?)`,
+    practiceAttemptId,
+    questionId,
+    questionIndex,
+    JSON.stringify(optionOrder),
+    startedAt,
+    deadlineAt
+  );
   return { optionOrder, startedAt, deadlineAt };
 }
 
-function finalizePracticeAttempt(db, practiceAttemptId, { status = 'COMPLETED', terminationReason = null, completedAt = Date.now() } = {}) {
-  const attempt = db.prepare('SELECT * FROM practice_attempts WHERE id = ?').get(practiceAttemptId);
+async function finalizePracticeAttempt(db, practiceAttemptId, { status = 'COMPLETED', terminationReason = null, completedAt = Date.now() } = {}) {
+  const attempt = await db.get('SELECT * FROM practice_attempts WHERE id = ?', practiceAttemptId);
   if (!attempt) return null;
   if (attempt.status !== 'IN_PROGRESS') return attempt;
 
   const questionOrder = JSON.parse(attempt.question_order_json);
   const totalQuestions = Math.max(1, questionOrder.length);
-  const answers = db.prepare('SELECT * FROM practice_answers WHERE practice_attempt_id = ?').all(practiceAttemptId);
+  const answers = await db.all('SELECT * FROM practice_answers WHERE practice_attempt_id = ?', practiceAttemptId);
 
   const correctCount = answers.filter((a) => a.status === 'ANSWERED' && a.is_correct === 1).length;
   const incorrectCount = answers.filter(
@@ -41,20 +47,19 @@ function finalizePracticeAttempt(db, practiceAttemptId, { status = 'COMPLETED', 
   const achievementLevel = computeAchievementLevel(score);
   const totalTimeMs = Math.max(0, completedAt - attempt.started_at);
 
-  db.prepare(`
-    UPDATE practice_attempts
-    SET status = ?,
-        completed_at = ?,
-        total_time_ms = ?,
-        score = ?,
-        correct_count = ?,
-        incorrect_count = ?,
-        unanswered_count = ?,
-        termination_reason = ?,
-        achievement_level = ?,
-        updated_at = ?
-    WHERE id = ?
-  `).run(
+  await db.run(
+    `UPDATE practice_attempts
+     SET status = ?,
+         completed_at = ?,
+         total_time_ms = ?,
+         score = ?,
+         correct_count = ?,
+         incorrect_count = ?,
+         unanswered_count = ?,
+         termination_reason = ?,
+         achievement_level = ?,
+         updated_at = ?
+     WHERE id = ?`,
     status,
     completedAt,
     totalTimeMs,
@@ -68,18 +73,18 @@ function finalizePracticeAttempt(db, practiceAttemptId, { status = 'COMPLETED', 
     practiceAttemptId
   );
 
-  return db.prepare('SELECT * FROM practice_attempts WHERE id = ?').get(practiceAttemptId);
+  return db.get('SELECT * FROM practice_attempts WHERE id = ?', practiceAttemptId);
 }
 
 /**
  * Enforce strict 30-second server-authoritative deadline in Practice Mode without touching official exam records.
  * On timeout, marks the question TIMEOUT and immediately terminates the practice attempt with QUESTION_TIMEOUT.
  */
-function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
-  const settings = getQuizSettings(db);
+async function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
+  const settings = await getQuizSettings(db);
   const durationSeconds = settings?.question_duration_seconds || config.defaultQuestionDurationSeconds;
 
-  let attempt = db.prepare('SELECT * FROM practice_attempts WHERE id = ?').get(practiceAttemptId);
+  let attempt = await db.get('SELECT * FROM practice_attempts WHERE id = ?', practiceAttemptId);
   if (!attempt || attempt.status !== 'IN_PROGRESS') {
     return attempt;
   }
@@ -88,12 +93,14 @@ function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
 
   while (attempt.status === 'IN_PROGRESS' && attempt.current_question_index < questionOrder.length) {
     const idx = attempt.current_question_index;
-    const answerRow = db.prepare(
-      'SELECT * FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?'
-    ).get(practiceAttemptId, idx);
+    const answerRow = await db.get(
+      'SELECT * FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?',
+      practiceAttemptId,
+      idx
+    );
 
     if (!answerRow) {
-      createPracticeAnswerSlot(db, {
+      await createPracticeAnswerSlot(db, {
         practiceAttemptId,
         questionId: questionOrder[idx],
         questionIndex: idx,
@@ -105,8 +112,12 @@ function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
 
     if (answerRow.status !== 'PENDING') {
       const nextIdx = idx + 1;
-      db.prepare('UPDATE practice_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?')
-        .run(nextIdx, now, practiceAttemptId);
+      await db.run(
+        'UPDATE practice_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?',
+        nextIdx,
+        now,
+        practiceAttemptId
+      );
 
       if (nextIdx >= questionOrder.length) {
         return finalizePracticeAttempt(db, practiceAttemptId, {
@@ -115,12 +126,14 @@ function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
         });
       }
 
-      const nextExisting = db.prepare(
-        'SELECT id FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?'
-      ).get(practiceAttemptId, nextIdx);
+      const nextExisting = await db.get(
+        'SELECT id FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?',
+        practiceAttemptId,
+        nextIdx
+      );
 
       if (!nextExisting) {
-        createPracticeAnswerSlot(db, {
+        await createPracticeAnswerSlot(db, {
           practiceAttemptId,
           questionId: questionOrder[nextIdx],
           questionIndex: nextIdx,
@@ -129,7 +142,7 @@ function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
         });
       }
 
-      attempt = db.prepare('SELECT * FROM practice_attempts WHERE id = ?').get(practiceAttemptId);
+      attempt = await db.get('SELECT * FROM practice_attempts WHERE id = ?', practiceAttemptId);
       continue;
     }
 
@@ -138,15 +151,18 @@ function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
     }
 
     const expiredAt = answerRow.question_deadline_at;
-    db.prepare(`
-      UPDATE practice_answers
-      SET status = 'TIMEOUT',
-          is_correct = 0,
-          points_earned = 0,
-          answered_at = ?,
-          time_spent_ms = ?
-      WHERE id = ? AND status = 'PENDING'
-    `).run(expiredAt, Math.max(0, expiredAt - answerRow.question_started_at), answerRow.id);
+    await db.run(
+      `UPDATE practice_answers
+       SET status = 'TIMEOUT',
+           is_correct = 0,
+           points_earned = 0,
+           answered_at = ?,
+           time_spent_ms = ?
+       WHERE id = ? AND status = 'PENDING'`,
+      expiredAt,
+      Math.max(0, expiredAt - answerRow.question_started_at),
+      answerRow.id
+    );
 
     return finalizePracticeAttempt(db, practiceAttemptId, {
       status: 'TERMINATED',
@@ -155,11 +171,11 @@ function syncPracticeProgress(db, practiceAttemptId, now = Date.now()) {
     });
   }
 
-  return db.prepare('SELECT * FROM practice_attempts WHERE id = ?').get(practiceAttemptId);
+  return db.get('SELECT * FROM practice_attempts WHERE id = ?', practiceAttemptId);
 }
 
-function buildPracticeStatePayload(db, attempt, now = Date.now()) {
-  const settings = getQuizSettings(db);
+async function buildPracticeStatePayload(db, attempt, now = Date.now()) {
+  const settings = await getQuizSettings(db);
   if (!attempt) {
     return { hasActivePractice: false };
   }
@@ -175,11 +191,13 @@ function buildPracticeStatePayload(db, attempt, now = Date.now()) {
   }
 
   const idx = attempt.current_question_index;
-  const answerRow = db.prepare(
-    'SELECT * FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?'
-  ).get(attempt.id, idx);
+  const answerRow = await db.get(
+    'SELECT * FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?',
+    attempt.id,
+    idx
+  );
 
-  const question = db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(answerRow.question_id);
+  const question = await db.get('SELECT * FROM quiz_questions WHERE id = ?', answerRow.question_id);
   const optionOrder = JSON.parse(answerRow.option_order_json);
   const optionMap = {
     A: question.option_a,
@@ -194,9 +212,10 @@ function buildPracticeStatePayload(db, attempt, now = Date.now()) {
     text: optionMap[origKey],
   }));
 
-  const stepRows = db.prepare(
-    'SELECT question_index, status FROM practice_answers WHERE practice_attempt_id = ? ORDER BY question_index ASC'
-  ).all(attempt.id);
+  const stepRows = await db.all(
+    'SELECT question_index, status FROM practice_answers WHERE practice_attempt_id = ? ORDER BY question_index ASC',
+    attempt.id
+  );
 
   const questionOrder = JSON.parse(attempt.question_order_json);
   const totalQuestions = questionOrder.length;
@@ -246,47 +265,55 @@ function buildPracticeStatePayload(db, attempt, now = Date.now()) {
  * Start a new unlimited admin practice attempt (or resume if restart=false).
  * Works regardless of official exam_status (WAITING, RUNNING, or ENDED).
  */
-export function startPracticeAttempt(db, adminId, { restart = false } = {}) {
-  return withTransaction(db, () => {
+export async function startPracticeAttempt(db, adminId, { restart = false } = {}) {
+  return withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
     const durationSeconds = settings?.question_duration_seconds || config.defaultQuestionDurationSeconds;
 
-    const existing = db.prepare(
-      "SELECT * FROM practice_attempts WHERE admin_id = ? AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1"
-    ).get(adminId);
+    const existing = await tx.get(
+      "SELECT * FROM practice_attempts WHERE admin_id = ? AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1",
+      adminId
+    );
 
     if (existing) {
       if (restart) {
-        finalizePracticeAttempt(db, existing.id, { status: 'ABANDONED', completedAt: now });
+        await finalizePracticeAttempt(tx, existing.id, { status: 'ABANDONED', completedAt: now });
       } else {
-        const synced = syncPracticeProgress(db, existing.id, now);
+        const synced = await syncPracticeProgress(tx, existing.id, now);
         if (synced.status === 'IN_PROGRESS') {
           return {
             started: true,
             resumed: true,
-            state: buildPracticeStatePayload(db, synced, now),
+            state: await buildPracticeStatePayload(tx, synced, now),
           };
         }
       }
     }
 
-    const priorCount = db
-      .prepare('SELECT COUNT(*) AS cnt FROM practice_attempts WHERE admin_id = ?')
-      .get(adminId).cnt;
+    const priorCount = (await tx.get(
+      'SELECT COUNT(*) AS cnt FROM practice_attempts WHERE admin_id = ?',
+      adminId
+    )).cnt;
 
-    const selectedQuestions = selectTenQuestions(db);
+    const selectedQuestions = await selectTenQuestions(tx);
     const questionIds = selectedQuestions.map((q) => q.id);
 
-    const insertRes = db.prepare(`
-      INSERT INTO practice_attempts (
+    const insertRes = await tx.run(
+      `INSERT INTO practice_attempts (
         admin_id, attempt_number, status, question_order_json,
         current_question_index, started_at, created_at, updated_at
-      ) VALUES (?, ?, 'IN_PROGRESS', ?, 0, ?, ?, ?)
-    `).run(adminId, priorCount + 1, JSON.stringify(questionIds), now, now, now);
+      ) VALUES (?, ?, 'IN_PROGRESS', ?, 0, ?, ?, ?) RETURNING id`,
+      adminId,
+      priorCount + 1,
+      JSON.stringify(questionIds),
+      now,
+      now,
+      now
+    );
 
     const practiceAttemptId = Number(insertRes.lastInsertRowid);
-    createPracticeAnswerSlot(db, {
+    await createPracticeAnswerSlot(tx, {
       practiceAttemptId,
       questionId: questionIds[0],
       questionIndex: 0,
@@ -294,39 +321,40 @@ export function startPracticeAttempt(db, adminId, { restart = false } = {}) {
       durationSeconds,
     });
 
-    const created = db.prepare('SELECT * FROM practice_attempts WHERE id = ?').get(practiceAttemptId);
+    const created = await tx.get('SELECT * FROM practice_attempts WHERE id = ?', practiceAttemptId);
     return {
       started: true,
       resumed: false,
-      state: buildPracticeStatePayload(db, created, now),
+      state: await buildPracticeStatePayload(tx, created, now),
     };
   });
 }
 
-export function getCurrentPracticeState(db, adminId) {
-  return withTransaction(db, () => {
+export async function getCurrentPracticeState(db, adminId) {
+  return withTransaction(db, async (tx) => {
     const now = Date.now();
-    const existing = db.prepare(
-      "SELECT * FROM practice_attempts WHERE admin_id = ? AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1"
-    ).get(adminId);
+    const existing = await tx.get(
+      "SELECT * FROM practice_attempts WHERE admin_id = ? AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1",
+      adminId
+    );
 
     if (!existing) {
       return { hasActivePractice: false };
     }
 
-    const synced = syncPracticeProgress(db, existing.id, now);
-    return buildPracticeStatePayload(db, synced, now);
+    const synced = await syncPracticeProgress(tx, existing.id, now);
+    return buildPracticeStatePayload(tx, synced, now);
   });
 }
 
-export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionIndex, selectedDisplayIndex }) {
-  const result = withTransaction(db, () => {
+export async function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionIndex, selectedDisplayIndex }) {
+  const result = await withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
 
     const attempt = practiceAttemptId
-      ? db.prepare('SELECT * FROM practice_attempts WHERE id = ? AND admin_id = ?').get(practiceAttemptId, adminId)
-      : db.prepare("SELECT * FROM practice_attempts WHERE admin_id = ? AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1").get(adminId);
+      ? await tx.get('SELECT * FROM practice_attempts WHERE id = ? AND admin_id = ?', practiceAttemptId, adminId)
+      : await tx.get("SELECT * FROM practice_attempts WHERE admin_id = ? AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1", adminId);
 
     if (!attempt) {
       throw new AppError(404, 'NO_ACTIVE_PRACTICE', 'No active practice attempt found.');
@@ -335,9 +363,11 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
       throw new AppError(409, 'PRACTICE_CLOSED', `Practice attempt is already ${attempt.status}.`);
     }
 
-    const targetRow = db.prepare(
-      'SELECT * FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?'
-    ).get(attempt.id, questionIndex);
+    const targetRow = await tx.get(
+      'SELECT * FROM practice_answers WHERE practice_attempt_id = ? AND question_index = ?',
+      attempt.id,
+      questionIndex
+    );
 
     if (!targetRow || questionIndex !== attempt.current_question_index) {
       throw new AppError(409, 'INVALID_QUESTION_INDEX', 'Submit an answer for the active practice question.');
@@ -347,7 +377,7 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
     }
 
     if (now > targetRow.question_deadline_at) {
-      const synced = syncPracticeProgress(db, attempt.id, now);
+      const synced = await syncPracticeProgress(tx, attempt.id, now);
       return {
         __committedError: new AppError(
           409,
@@ -370,7 +400,7 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
       throw new AppError(400, 'INVALID_OPTION', 'Selected option is invalid.');
     }
 
-    const question = db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(targetRow.question_id);
+    const question = await tx.get('SELECT * FROM quiz_questions WHERE id = ?', targetRow.question_id);
     const isCorrect = selectedOriginalOption === question.correct_option ? 1 : 0;
     const timeSpentMs = Math.max(0, now - targetRow.question_started_at);
 
@@ -380,19 +410,18 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
         tried.push(selectedDisplayIndex);
       }
 
-      const updateRes = db.prepare(`
-        UPDATE practice_answers
-        SET selected_original_option = ?,
-            selected_display_index = ?,
-            is_correct = 0,
-            wrong_attempts = 1,
-            tried_options_json = ?,
-            points_earned = 0,
-            status = 'ANSWERED',
-            answered_at = ?,
-            time_spent_ms = ?
-        WHERE id = ? AND status = 'PENDING'
-      `).run(
+      const updateRes = await tx.run(
+        `UPDATE practice_answers
+         SET selected_original_option = ?,
+             selected_display_index = ?,
+             is_correct = 0,
+             wrong_attempts = 1,
+             tried_options_json = ?,
+             points_earned = 0,
+             status = 'ANSWERED',
+             answered_at = ?,
+             time_spent_ms = ?
+         WHERE id = ? AND status = 'PENDING'`,
         selectedOriginalOption,
         selectedDisplayIndex,
         JSON.stringify(tried),
@@ -405,7 +434,7 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
         throw new AppError(409, 'ANSWER_ALREADY_LOCKED', 'This practice question is already locked.');
       }
 
-      const terminatedAttempt = finalizePracticeAttempt(db, attempt.id, {
+      const terminatedAttempt = await finalizePracticeAttempt(tx, attempt.id, {
         status: 'TERMINATED',
         terminationReason: 'INCORRECT_ANSWER',
         completedAt: now,
@@ -425,17 +454,23 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
     }
 
     const pointsEarned = 10;
-    const updateCorrectRes = db.prepare(`
-      UPDATE practice_answers
-      SET selected_original_option = ?,
-          selected_display_index = ?,
-          is_correct = 1,
-          points_earned = ?,
-          status = 'ANSWERED',
-          answered_at = ?,
-          time_spent_ms = ?
-      WHERE id = ? AND status = 'PENDING'
-    `).run(selectedOriginalOption, selectedDisplayIndex, pointsEarned, now, timeSpentMs, targetRow.id);
+    const updateCorrectRes = await tx.run(
+      `UPDATE practice_answers
+       SET selected_original_option = ?,
+           selected_display_index = ?,
+           is_correct = 1,
+           points_earned = ?,
+           status = 'ANSWERED',
+           answered_at = ?,
+           time_spent_ms = ?
+       WHERE id = ? AND status = 'PENDING'`,
+      selectedOriginalOption,
+      selectedDisplayIndex,
+      pointsEarned,
+      now,
+      timeSpentMs,
+      targetRow.id
+    );
 
     if (updateCorrectRes.changes !== 1) {
       throw new AppError(409, 'ANSWER_ALREADY_LOCKED', 'This practice question is already locked.');
@@ -450,11 +485,15 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
 
     const questionOrder = JSON.parse(attempt.question_order_json);
     const nextIdx = attempt.current_question_index + 1;
-    db.prepare('UPDATE practice_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?')
-      .run(nextIdx, now, attempt.id);
+    await tx.run(
+      'UPDATE practice_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?',
+      nextIdx,
+      now,
+      attempt.id
+    );
 
     if (nextIdx >= questionOrder.length) {
-      const finalized = finalizePracticeAttempt(db, attempt.id, { status: 'COMPLETED', completedAt: now });
+      const finalized = await finalizePracticeAttempt(tx, attempt.id, { status: 'COMPLETED', completedAt: now });
       return {
         accepted: true,
         isCorrect: true,
@@ -469,7 +508,7 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
     }
 
     const durationSeconds = settings?.question_duration_seconds || config.defaultQuestionDurationSeconds;
-    createPracticeAnswerSlot(db, {
+    await createPracticeAnswerSlot(tx, {
       practiceAttemptId: attempt.id,
       questionId: questionOrder[nextIdx],
       questionIndex: nextIdx,
@@ -495,17 +534,17 @@ export function submitPracticeAnswer(db, adminId, { practiceAttemptId, questionI
   return result;
 }
 
-export function getPracticeResults(db, adminId, practiceAttemptId = null) {
+export async function getPracticeResults(db, adminId, practiceAttemptId = null) {
   const attempt = practiceAttemptId
-    ? db.prepare('SELECT * FROM practice_attempts WHERE id = ? AND admin_id = ?').get(practiceAttemptId, adminId)
-    : db.prepare("SELECT * FROM practice_attempts WHERE admin_id = ? AND status IN ('COMPLETED', 'TERMINATED') ORDER BY id DESC LIMIT 1").get(adminId);
+    ? await db.get('SELECT * FROM practice_attempts WHERE id = ? AND admin_id = ?', practiceAttemptId, adminId)
+    : await db.get("SELECT * FROM practice_attempts WHERE admin_id = ? AND status IN ('COMPLETED', 'TERMINATED') ORDER BY id DESC LIMIT 1", adminId);
 
   if (!attempt) {
     throw new AppError(404, 'NO_PRACTICE_RESULTS', 'No completed practice attempt found.');
   }
 
   if (attempt.status === 'IN_PROGRESS') {
-    const synced = withTransaction(db, () => syncPracticeProgress(db, attempt.id, Date.now()));
+    const synced = await withTransaction(db, (tx) => syncPracticeProgress(tx, attempt.id, Date.now()));
     if (synced.status === 'IN_PROGRESS') {
       throw new AppError(409, 'PRACTICE_IN_PROGRESS', 'Practice attempt is still in progress.');
     }
@@ -515,9 +554,9 @@ export function getPracticeResults(db, adminId, practiceAttemptId = null) {
   return buildPracticeResultsPayload(db, attempt);
 }
 
-function buildPracticeResultsPayload(db, attempt) {
-  const rows = db.prepare(`
-    SELECT
+async function buildPracticeResultsPayload(db, attempt) {
+  const rows = await db.all(
+    `SELECT
       pa.question_index,
       pa.selected_original_option,
       pa.is_correct,
@@ -537,8 +576,9 @@ function buildPracticeResultsPayload(db, attempt) {
     FROM practice_answers pa
     JOIN quiz_questions qq ON qq.id = pa.question_id
     WHERE pa.practice_attempt_id = ?
-    ORDER BY pa.question_index ASC
-  `).all(attempt.id);
+    ORDER BY pa.question_index ASC`,
+    attempt.id
+  );
 
   const answerReview = rows.map((r) => {
     const optionMap = { A: r.option_a, B: r.option_b, C: r.option_c, D: r.option_d };
@@ -578,9 +618,9 @@ function buildPracticeResultsPayload(db, attempt) {
   };
 }
 
-export function getPracticeHistory(db, adminId) {
-  return db.prepare(`
-    SELECT
+export async function getPracticeHistory(db, adminId) {
+  return db.all(
+    `SELECT
       id,
       attempt_number,
       status,
@@ -595,6 +635,7 @@ export function getPracticeHistory(db, adminId) {
     FROM practice_attempts
     WHERE admin_id = ?
     ORDER BY id DESC
-    LIMIT 20
-  `).all(adminId);
+    LIMIT 20`,
+    adminId
+  );
 }

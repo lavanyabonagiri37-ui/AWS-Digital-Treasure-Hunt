@@ -10,6 +10,8 @@
     "build": "npm --prefix client run build",
     "start": "NODE_ENV=production node server/src/index.js",
     "seed": "node server/src/db/seed.js",
+    "migrate": "node server/src/db/runMigrations.js",
+    "migrate:pg": "node server/src/db/migrateFromSqlite.js",
     "test": "node --test server/tests/*.test.js"
   },
   "dependencies": {
@@ -17,6 +19,7 @@
     "express": "^4.21.2",
     "helmet": "^8.0.0",
     "nodemailer": "^6.9.16",
+    "pg": "^8.23.1",
     "zod": "^3.24.1"
   }
 }

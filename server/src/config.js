@@ -39,6 +39,8 @@ export const config = {
   port: Number(process.env.PORT || 4000),
   appOrigin: process.env.APP_ORIGIN || 'http://localhost:5173',
   trustProxy: process.env.TRUST_PROXY === 'true',
+  databaseUrl: process.env.DATABASE_URL || '',
+  pgSsl: process.env.PG_SSL !== 'false',
   dbPath: path.resolve(ROOT_DIR, process.env.DB_PATH || './data/treasure-hunt.db'),
   sessionSecret: process.env.SESSION_SECRET || 'dev-only-treasure-hunt-session-secret-change-in-prod',
   cookieSecure: process.env.COOKIE_SECURE === 'true' || isProd,
@@ -62,6 +64,10 @@ export const config = {
     user: process.env.SMTP_USER || '',
     pass: process.env.SMTP_PASS || '',
     from: process.env.SMTP_FROM || 'AWS Digital Treasure Hunt <no-reply@awsclub.edu>',
+  },
+  emailApi: {
+    brevoApiKey: process.env.BREVO_API_KEY || '',
+    resendApiKey: process.env.RESEND_API_KEY || '',
   },
   sms: {
     webhookUrl: process.env.SMS_WEBHOOK_URL || '',

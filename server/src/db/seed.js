@@ -284,51 +284,50 @@ export const DEFAULT_QUESTIONS = [
   },
 ];
 
-export function ensureSeeded(db) {
+export async function ensureSeeded(db) {
   const now = Date.now();
 
   // 1. Ensure quiz_settings row exists
-  const existingSettings = db.prepare('SELECT id FROM quiz_settings WHERE id = 1').get();
+  const existingSettings = await db.get('SELECT id FROM quiz_settings WHERE id = 1');
   if (!existingSettings) {
-    db.prepare(`
-      INSERT INTO quiz_settings (
+    await db.run(
+      `INSERT INTO quiz_settings (
         id, event_title, registration_open, quiz_enabled, exam_status, late_entry_policy,
         max_attempts, max_exam_sessions, exam_session_number,
         quiz_start_at, quiz_end_at, max_violations,
         question_duration_seconds, allow_answer_review,
         require_email_verification, updated_at
-      ) VALUES (1, 'AWS DIGITAL TREASURE HUNT', 1, 1, 'WAITING', 'ALLOW', 1, 0, 1, NULL, NULL, ?, ?, 0, 1, ?)
-    `).run(config.defaultMaxViolations, config.defaultQuestionDurationSeconds, now);
+      ) VALUES (1, 'AWS DIGITAL TREASURE HUNT', 1, 1, 'WAITING', 'ALLOW', 1, 0, 1, NULL, NULL, ?, ?, 0, 1, ?)`,
+      config.defaultMaxViolations,
+      config.defaultQuestionDurationSeconds,
+      now
+    );
   }
 
   // 2. Ensure default administrator exists
-  const existingAdmin = db.prepare('SELECT id FROM administrators LIMIT 1').get();
+  const existingAdmin = await db.get('SELECT id FROM administrators LIMIT 1');
   if (!existingAdmin) {
-    db.prepare(`
-      INSERT INTO administrators (username, email, full_name, password_hash, role, created_at)
-      VALUES (?, ?, ?, ?, 'SUPER_ADMIN', ?)
-    `).run(
+    await db.run(
+      `INSERT INTO administrators (username, email, full_name, password_hash, role, created_at)
+       VALUES (?, ?, ?, ?, 'SUPER_ADMIN', ?)`,
       config.adminSeed.username.trim().toLowerCase(),
       config.adminSeed.email.trim().toLowerCase(),
       config.adminSeed.fullName,
       hashPassword(config.adminSeed.password),
-      now,
+      now
     );
   }
 
   // 3. Seed questions if quiz_questions is empty
-  const questionCount = db.prepare('SELECT COUNT(*) AS cnt FROM quiz_questions').get().cnt;
+  const questionCount = (await db.get('SELECT COUNT(*) AS cnt FROM quiz_questions')).cnt;
   if (questionCount === 0) {
-    const insertStmt = db.prepare(`
-      INSERT INTO quiz_questions (
-        category, difficulty, mission_title, clue_text,
-        question_text, option_a, option_b, option_c, option_d,
-        correct_option, explanation, is_active, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `);
-
     for (const q of DEFAULT_QUESTIONS) {
-      insertStmt.run(
+      await db.run(
+        `INSERT INTO quiz_questions (
+          category, difficulty, mission_title, clue_text,
+          question_text, option_a, option_b, option_c, option_d,
+          correct_option, explanation, is_active, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         q.category,
         q.difficulty,
         q.mission_title,
@@ -341,7 +340,7 @@ export function ensureSeeded(db) {
         q.correct_option,
         q.explanation,
         now,
-        now,
+        now
       );
     }
   }
@@ -351,9 +350,10 @@ export function ensureSeeded(db) {
 const isDirectRun = process.argv[1] && process.argv[1].endsWith('seed.js');
 if (isDirectRun) {
   const db = createDatabase();
-  ensureSeeded(db);
-  const qCount = db.prepare('SELECT COUNT(*) AS cnt FROM quiz_questions').get().cnt;
-  const aCount = db.prepare('SELECT COUNT(*) AS cnt FROM administrators').get().cnt;
-  console.log(`Seed complete: ${qCount} questions, ${aCount} administrator(s), settings initialized.`);
-  db.close();
+  await db.ensureInitialized();
+  await ensureSeeded(db);
+  const qCount = (await db.get('SELECT COUNT(*) AS cnt FROM quiz_questions')).cnt;
+  const aCount = (await db.get('SELECT COUNT(*) AS cnt FROM administrators')).cnt;
+  console.log(`Seed complete (${db.dialect}): ${qCount} questions, ${aCount} administrator(s), settings initialized.`);
+  await db.close();
 }

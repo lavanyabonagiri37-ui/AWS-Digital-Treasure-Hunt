@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { z } from 'zod';
 import { config } from '../config.js';
-import { withTransaction } from '../db/database.js';
+import { isUniqueConstraintError, withTransaction } from '../db/database.js';
 import {
   PARTICIPANT_COOKIE,
   clearAuthCookie,
@@ -95,7 +95,7 @@ const DUPLICATE_MESSAGES = {
     'This unique Participant ID is already registered.',
 };
 
-function recordDuplicateAttempt(db, {
+async function recordDuplicateAttempt(executor, {
   parsed,
   normalizedEmail,
   normalizedMobile,
@@ -104,15 +104,14 @@ function recordDuplicateAttempt(db, {
   matchedParticipantId,
   req,
 }) {
-  db.prepare(`
-    INSERT INTO duplicate_registration_attempts (
+  await executor.run(
+    `INSERT INTO duplicate_registration_attempts (
       attempted_full_name, attempted_email, attempted_normalized_email,
       attempted_mobile, attempted_normalized_mobile,
       attempted_college_name, attempted_department, attempted_academic_year,
       attempted_roll_number, attempted_participant_code,
       conflict_type, matched_participant_id, ip_address, user_agent, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     parsed.fullName || null,
     parsed.email?.trim() || null,
     normalizedEmail || null,
@@ -148,13 +147,21 @@ function serializeParticipantProfile(row) {
   };
 }
 
+function mapUniqueConstraintError(err) {
+  const hint = `${err?.constraint || ''} ${err?.message || ''}`.toLowerCase();
+  if (hint.includes('mobile')) return 'DUPLICATE_MOBILE';
+  if (hint.includes('roll') || hint.includes('college_roll')) return 'DUPLICATE_COLLEGE_ROLL';
+  if (hint.includes('participant_code')) return 'DUPLICATE_PARTICIPANT_ID';
+  return 'DUPLICATE_EMAIL';
+}
+
 export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
   const router = express.Router();
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'auth' });
 
   router.post('/register', authLimiter, async (req, res, next) => {
     try {
-      const settings = getQuizSettings(db);
+      const settings = await getQuizSettings(db);
       if (!settings.registration_open) {
         return res.status(403).json({
           error: 'REGISTRATION_CLOSED',
@@ -195,12 +202,13 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
 
       let txOutcome;
       try {
-        txOutcome = withTransaction(db, () => {
-          const existingEmail = db
-            .prepare('SELECT id FROM participants WHERE normalized_email = ?')
-            .get(normalizedEmail);
+        txOutcome = await withTransaction(db, async (tx) => {
+          const existingEmail = await tx.get(
+            'SELECT id FROM participants WHERE normalized_email = ?',
+            normalizedEmail
+          );
           if (existingEmail) {
-            recordDuplicateAttempt(db, {
+            await recordDuplicateAttempt(tx, {
               parsed,
               normalizedEmail,
               normalizedMobile,
@@ -212,11 +220,12 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
             return { duplicate: 'DUPLICATE_EMAIL' };
           }
 
-          const existingMobile = db
-            .prepare('SELECT id FROM participants WHERE normalized_mobile = ?')
-            .get(normalizedMobile);
+          const existingMobile = await tx.get(
+            'SELECT id FROM participants WHERE normalized_mobile = ?',
+            normalizedMobile
+          );
           if (existingMobile) {
-            recordDuplicateAttempt(db, {
+            await recordDuplicateAttempt(tx, {
               parsed,
               normalizedEmail,
               normalizedMobile,
@@ -228,13 +237,13 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
             return { duplicate: 'DUPLICATE_MOBILE' };
           }
 
-          const existingCollegeRoll = db
-            .prepare(
-              'SELECT id FROM participants WHERE normalized_college_name = ? AND normalized_roll_number = ?'
-            )
-            .get(normalizedCollegeName, normalizedRollNumber);
+          const existingCollegeRoll = await tx.get(
+            'SELECT id FROM participants WHERE normalized_college_name = ? AND normalized_roll_number = ?',
+            normalizedCollegeName,
+            normalizedRollNumber
+          );
           if (existingCollegeRoll) {
-            recordDuplicateAttempt(db, {
+            await recordDuplicateAttempt(tx, {
               parsed,
               normalizedEmail,
               normalizedMobile,
@@ -246,11 +255,12 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
             return { duplicate: 'DUPLICATE_COLLEGE_ROLL' };
           }
 
-          const existingCode = db
-            .prepare('SELECT id FROM participants WHERE participant_code = ?')
-            .get(participantCode);
+          const existingCode = await tx.get(
+            'SELECT id FROM participants WHERE participant_code = ?',
+            participantCode
+          );
           if (existingCode) {
-            recordDuplicateAttempt(db, {
+            await recordDuplicateAttempt(tx, {
               parsed,
               normalizedEmail,
               normalizedMobile,
@@ -262,8 +272,8 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
             return { duplicate: 'DUPLICATE_PARTICIPANT_ID' };
           }
 
-          const insertRes = db.prepare(`
-            INSERT INTO participants (
+          const insertRes = await tx.run(
+            `INSERT INTO participants (
               full_name, email, normalized_email,
               mobile_number, normalized_mobile,
               college_name, normalized_college_name,
@@ -274,8 +284,7 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
               verification_token_hash, verification_code_hash, verification_expires_at, email_otp_attempts,
               mobile_otp_hash, mobile_otp_expires_at, mobile_otp_attempts,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, ?, 0, ?, ?)
-          `).run(
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, ?, 0, ?, ?) RETURNING id`,
             parsed.fullName,
             parsed.email.trim(),
             normalizedEmail,
@@ -301,14 +310,9 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
           return { duplicate: null, participantId: Number(insertRes.lastInsertRowid) };
         });
       } catch (err) {
-        if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-          const msg = String(err.message || '');
-          let conflictType = 'DUPLICATE_EMAIL';
-          if (msg.includes('normalized_mobile')) conflictType = 'DUPLICATE_MOBILE';
-          else if (msg.includes('normalized_roll_number') || msg.includes('college_roll')) conflictType = 'DUPLICATE_COLLEGE_ROLL';
-          else if (msg.includes('participant_code')) conflictType = 'DUPLICATE_PARTICIPANT_ID';
-
-          recordDuplicateAttempt(db, {
+        if (isUniqueConstraintError(err)) {
+          const conflictType = mapUniqueConstraintError(err);
+          await recordDuplicateAttempt(db, {
             parsed,
             normalizedEmail,
             normalizedMobile,
@@ -355,10 +359,10 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       ]);
 
       if (emailResult.status === 'rejected' || mobileResult.status === 'rejected') {
-        // Roll back newly inserted unverified row so failed OTP delivery never leaves an unusable ghost account
-        db.prepare(
-          'DELETE FROM participants WHERE id = ? AND email_verified = 0 AND mobile_verified = 0'
-        ).run(txOutcome.participantId);
+        await db.run(
+          'DELETE FROM participants WHERE id = ? AND email_verified = 0 AND mobile_verified = 0',
+          txOutcome.participantId
+        );
 
         const failureErr =
           emailResult.status === 'rejected' ? emailResult.reason : mobileResult.reason;
@@ -391,21 +395,23 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
     }
   });
 
-  router.post('/verify-email', authLimiter, (req, res, next) => {
+  router.post('/verify-email', authLimiter, async (req, res, next) => {
     try {
       const payload = verifyEmailSchema.parse(req.body);
       const now = Date.now();
       let participant = null;
 
       if ('token' in payload) {
-        participant = db
-          .prepare('SELECT * FROM participants WHERE verification_token_hash = ?')
-          .get(sha256(payload.token));
+        participant = await db.get(
+          'SELECT * FROM participants WHERE verification_token_hash = ?',
+          sha256(payload.token)
+        );
       } else {
         const normalized = normalizeEmail(payload.email);
-        participant = db
-          .prepare('SELECT * FROM participants WHERE normalized_email = ?')
-          .get(normalized);
+        participant = await db.get(
+          'SELECT * FROM participants WHERE normalized_email = ?',
+          normalized
+        );
       }
 
       if (!participant) {
@@ -450,26 +456,31 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
           : participant.verification_code_hash === sha256(payload.code);
 
       if (!codeMatched) {
-        db.prepare(
-          'UPDATE participants SET email_otp_attempts = email_otp_attempts + 1, updated_at = ? WHERE id = ?'
-        ).run(now, participant.id);
+        await db.run(
+          'UPDATE participants SET email_otp_attempts = email_otp_attempts + 1, updated_at = ? WHERE id = ?',
+          now,
+          participant.id
+        );
         return res.status(400).json({
           error: 'INVALID_VERIFICATION',
           message: 'Invalid Email OTP. Please check the 6-digit code and try again.',
         });
       }
 
-      db.prepare(`
-        UPDATE participants
-        SET email_verified = 1,
-            verification_token_hash = NULL,
-            verification_code_hash = NULL,
-            verification_expires_at = NULL,
-            email_otp_attempts = 0,
-            verified_at = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(now, now, participant.id);
+      await db.run(
+        `UPDATE participants
+         SET email_verified = 1,
+             verification_token_hash = NULL,
+             verification_code_hash = NULL,
+             verification_expires_at = NULL,
+             email_otp_attempts = 0,
+             verified_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        now,
+        now,
+        participant.id
+      );
 
       const mobileVerified = Boolean(participant.mobile_verified);
       return res.json({
@@ -489,22 +500,24 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
     }
   });
 
-  router.post('/verify-mobile', authLimiter, (req, res, next) => {
+  router.post('/verify-mobile', authLimiter, async (req, res, next) => {
     try {
       const payload = verifyMobileSchema.parse(req.body);
       const now = Date.now();
 
       let participant = null;
       if (payload.email) {
-        participant = db
-          .prepare('SELECT * FROM participants WHERE normalized_email = ?')
-          .get(normalizeEmail(payload.email));
+        participant = await db.get(
+          'SELECT * FROM participants WHERE normalized_email = ?',
+          normalizeEmail(payload.email)
+        );
       } else if (payload.mobileNumber) {
         const normMobile = normalizeMobileNumber(payload.mobileNumber);
         if (normMobile) {
-          participant = db
-            .prepare('SELECT * FROM participants WHERE normalized_mobile = ?')
-            .get(normMobile);
+          participant = await db.get(
+            'SELECT * FROM participants WHERE normalized_mobile = ?',
+            normMobile
+          );
         }
       }
 
@@ -545,36 +558,41 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       }
 
       if (participant.mobile_otp_hash !== sha256(payload.code)) {
-        db.prepare(
-          'UPDATE participants SET mobile_otp_attempts = mobile_otp_attempts + 1, updated_at = ? WHERE id = ?'
-        ).run(now, participant.id);
+        await db.run(
+          'UPDATE participants SET mobile_otp_attempts = mobile_otp_attempts + 1, updated_at = ? WHERE id = ?',
+          now,
+          participant.id
+        );
         return res.status(400).json({
           error: 'INVALID_MOBILE_OTP',
           message: 'Invalid Mobile OTP. Please check the 6-digit code and try again.',
         });
       }
 
-      const duplicateVerified = withTransaction(db, () => {
+      const duplicateVerified = await withTransaction(db, async (tx) => {
         if (participant.normalized_mobile) {
-          const other = db
-            .prepare(
-              'SELECT id FROM participants WHERE normalized_mobile = ? AND mobile_verified = 1 AND id != ?'
-            )
-            .get(participant.normalized_mobile, participant.id);
+          const other = await tx.get(
+            'SELECT id FROM participants WHERE normalized_mobile = ? AND mobile_verified = 1 AND id != ?',
+            participant.normalized_mobile,
+            participant.id
+          );
           if (other) {
             return true;
           }
         }
-        db.prepare(`
-          UPDATE participants
-          SET mobile_verified = 1,
-              mobile_otp_hash = NULL,
-              mobile_otp_expires_at = NULL,
-              mobile_otp_attempts = 0,
-              mobile_verified_at = ?,
-              updated_at = ?
-          WHERE id = ?
-        `).run(now, now, participant.id);
+        await tx.run(
+          `UPDATE participants
+           SET mobile_verified = 1,
+               mobile_otp_hash = NULL,
+               mobile_otp_expires_at = NULL,
+               mobile_otp_attempts = 0,
+               mobile_verified_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          now,
+          now,
+          participant.id
+        );
         return false;
       });
 
@@ -607,9 +625,10 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
     try {
       const { email } = z.object({ email: z.string().trim().email() }).parse(req.body);
       const normalized = normalizeEmail(email);
-      const participant = db
-        .prepare('SELECT * FROM participants WHERE normalized_email = ?')
-        .get(normalized);
+      const participant = await db.get(
+        'SELECT * FROM participants WHERE normalized_email = ?',
+        normalized
+      );
 
       if (!participant) {
         return res.json({
@@ -630,15 +649,20 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       const emailOtp = generateVerificationCode();
       const expiresAt = now + config.verificationTtlMs;
 
-      db.prepare(`
-        UPDATE participants
-        SET verification_token_hash = ?,
-            verification_code_hash = ?,
-            verification_expires_at = ?,
-            email_otp_attempts = 0,
-            updated_at = ?
-        WHERE id = ?
-      `).run(sha256(rawToken), sha256(emailOtp), expiresAt, now, participant.id);
+      await db.run(
+        `UPDATE participants
+         SET verification_token_hash = ?,
+             verification_code_hash = ?,
+             verification_expires_at = ?,
+             email_otp_attempts = 0,
+             updated_at = ?
+         WHERE id = ?`,
+        sha256(rawToken),
+        sha256(emailOtp),
+        expiresAt,
+        now,
+        participant.id
+      );
 
       const origin = req.headers.origin || config.appOrigin;
       const verificationUrl = `${origin}/verify-email?token=${encodeURIComponent(rawToken)}`;
@@ -665,15 +689,17 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       const payload = resendMobileSchema.parse(req.body);
       let participant = null;
       if (payload.email) {
-        participant = db
-          .prepare('SELECT * FROM participants WHERE normalized_email = ?')
-          .get(normalizeEmail(payload.email));
+        participant = await db.get(
+          'SELECT * FROM participants WHERE normalized_email = ?',
+          normalizeEmail(payload.email)
+        );
       } else if (payload.mobileNumber) {
         const normMobile = normalizeMobileNumber(payload.mobileNumber);
         if (normMobile) {
-          participant = db
-            .prepare('SELECT * FROM participants WHERE normalized_mobile = ?')
-            .get(normMobile);
+          participant = await db.get(
+            'SELECT * FROM participants WHERE normalized_mobile = ?',
+            normMobile
+          );
         }
       }
 
@@ -695,14 +721,18 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       const mobileOtp = generateVerificationCode();
       const expiresAt = now + config.verificationTtlMs;
 
-      db.prepare(`
-        UPDATE participants
-        SET mobile_otp_hash = ?,
-            mobile_otp_expires_at = ?,
-            mobile_otp_attempts = 0,
-            updated_at = ?
-        WHERE id = ?
-      `).run(sha256(mobileOtp), expiresAt, now, participant.id);
+      await db.run(
+        `UPDATE participants
+         SET mobile_otp_hash = ?,
+             mobile_otp_expires_at = ?,
+             mobile_otp_attempts = 0,
+             updated_at = ?
+         WHERE id = ?`,
+        sha256(mobileOtp),
+        expiresAt,
+        now,
+        participant.id
+      );
 
       await sendMobileOtpSms({
         toMobile: participant.normalized_mobile,
@@ -722,13 +752,14 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
     }
   });
 
-  router.post('/login', authLimiter, (req, res, next) => {
+  router.post('/login', authLimiter, async (req, res, next) => {
     try {
       const parsed = loginSchema.parse(req.body);
       const normalized = normalizeEmail(parsed.email);
-      const participant = db
-        .prepare('SELECT * FROM participants WHERE normalized_email = ?')
-        .get(normalized);
+      const participant = await db.get(
+        'SELECT * FROM participants WHERE normalized_email = ?',
+        normalized
+      );
 
       if (!participant || !verifyPassword(parsed.password, participant.password_hash)) {
         return res.status(401).json({
@@ -737,7 +768,7 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
         });
       }
 
-      const settings = getQuizSettings(db);
+      const settings = await getQuizSettings(db);
       if (!participant.email_verified) {
         return res.status(403).json({
           error: 'EMAIL_NOT_VERIFIED',
@@ -760,7 +791,7 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
         });
       }
 
-      const { rawToken } = createSession(db, {
+      const { rawToken } = await createSession(db, {
         subjectType: 'PARTICIPANT',
         subjectId: participant.id,
         ipAddress: req.ip,
@@ -770,13 +801,16 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
 
       setAuthCookie(res, PARTICIPANT_COOKIE, rawToken, config.participantSessionTtlMs);
 
-      const attempt = db
-        .prepare('SELECT id, attempt_number, exam_session_number, status, current_question_index, score FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1')
-        .get(participant.id);
+      const attempt = await db.get(
+        'SELECT id, attempt_number, exam_session_number, status, current_question_index, score FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1',
+        participant.id
+      );
 
-      const usedAttemptsInSession = db
-        .prepare('SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ?')
-        .get(participant.id, settings.exam_session_number || 1).cnt;
+      const usedAttemptsInSession = (await db.get(
+        'SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ?',
+        participant.id,
+        settings.exam_session_number || 1
+      )).cnt;
 
       return res.json({
         authenticated: true,
@@ -797,68 +831,80 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
     }
   });
 
-  router.post('/logout', (req, res) => {
-    const rawToken = req.cookies?.[PARTICIPANT_COOKIE];
-    revokeSessionByRawToken(db, rawToken);
-    clearAuthCookie(res, PARTICIPANT_COOKIE);
-    return res.json({ loggedOut: true });
+  router.post('/logout', async (req, res, next) => {
+    try {
+      const rawToken = req.cookies?.[PARTICIPANT_COOKIE];
+      await revokeSessionByRawToken(db, rawToken);
+      clearAuthCookie(res, PARTICIPANT_COOKIE);
+      return res.json({ loggedOut: true });
+    } catch (err) {
+      return next(err);
+    }
   });
 
-  router.get('/me', (req, res) => {
-    const settings = getQuizSettings(db);
-    const rawToken = req.cookies?.[PARTICIPANT_COOKIE];
-    if (!rawToken) {
+  router.get('/me', async (req, res, next) => {
+    try {
+      const settings = await getQuizSettings(db);
+      const rawToken = req.cookies?.[PARTICIPANT_COOKIE];
+      if (!rawToken) {
+        return res.json({
+          authenticated: false,
+          settings: serializePublicSettings(settings),
+        });
+      }
+
+      const sessionId = sha256(rawToken);
+      const now = Date.now();
+      const row = await db.get(
+        `SELECT
+          s.id AS session_id,
+          s.expires_at,
+          s.revoked_at,
+          p.*
+        FROM sessions s
+        JOIN participants p ON p.id = s.subject_id
+        WHERE s.id = ? AND s.subject_type = 'PARTICIPANT'`,
+        sessionId
+      );
+
+      if (!row || row.revoked_at !== null || row.expires_at <= now) {
+        clearAuthCookie(res, PARTICIPANT_COOKIE);
+        return res.json({
+          authenticated: false,
+          settings: serializePublicSettings(settings),
+        });
+      }
+
+      const attempt = await db.get(
+        'SELECT id, attempt_number, exam_session_number, status, current_question_index, violation_count FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1',
+        row.id
+      );
+
+      const usedAttemptsInSession = (await db.get(
+        'SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ?',
+        row.id,
+        settings.exam_session_number || 1
+      )).cnt;
+
       return res.json({
-        authenticated: false,
+        authenticated: true,
+        participant: serializeParticipantProfile(row),
+        attemptSummary: attempt
+          ? {
+              id: attempt.id,
+              attemptNumber: attempt.attempt_number,
+              examSessionNumber: attempt.exam_session_number,
+              usedAttemptsInSession,
+              status: attempt.status,
+              currentQuestionIndex: attempt.current_question_index,
+              violationCount: attempt.violation_count,
+            }
+          : null,
         settings: serializePublicSettings(settings),
       });
+    } catch (err) {
+      return next(err);
     }
-
-    const sessionId = sha256(rawToken);
-    const now = Date.now();
-    const row = db.prepare(`
-      SELECT
-        s.id AS session_id,
-        s.expires_at,
-        s.revoked_at,
-        p.*
-      FROM sessions s
-      JOIN participants p ON p.id = s.subject_id
-      WHERE s.id = ? AND s.subject_type = 'PARTICIPANT'
-    `).get(sessionId);
-
-    if (!row || row.revoked_at !== null || row.expires_at <= now) {
-      clearAuthCookie(res, PARTICIPANT_COOKIE);
-      return res.json({
-        authenticated: false,
-        settings: serializePublicSettings(settings),
-      });
-    }
-
-    const attempt = db
-      .prepare('SELECT id, attempt_number, exam_session_number, status, current_question_index, violation_count FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1')
-      .get(row.id);
-
-    const usedAttemptsInSession = db
-      .prepare('SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ?')
-      .get(row.id, settings.exam_session_number || 1).cnt;
-
-    return res.json({
-      authenticated: true,
-      participant: serializeParticipantProfile(row),
-      attemptSummary: attempt
-        ? {
-            id: attempt.id,
-            attemptNumber: attempt.attempt_number,
-            examSessionNumber: attempt.exam_session_number,
-            usedAttemptsInSession,
-            status: attempt.status,
-            currentQuestionIndex: attempt.current_question_index,
-            violationCount: attempt.violation_count,
-          }
-        : null,
-      settings: serializePublicSettings(settings),
-    });
   });
 
   router.requireParticipant = requireParticipantAuth(db);

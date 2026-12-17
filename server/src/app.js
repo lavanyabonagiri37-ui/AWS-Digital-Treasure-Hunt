@@ -5,6 +5,7 @@ import express from 'express';
 import helmet from 'helmet';
 import { ZodError } from 'zod';
 import { ROOT_DIR, config } from './config.js';
+import { isUniqueConstraintError, wrapSqliteDatabase } from './db/database.js';
 import { ensureSeeded } from './db/seed.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createAuthRouter } from './routes/auth.js';
@@ -12,12 +13,18 @@ import { createQuizRouter } from './routes/quiz.js';
 import { createExamEventsHub } from './services/examEventsHub.js';
 import { AppError } from './services/quizEngine.js';
 
-export function createApp({ db, onOtpDispatched = null }) {
-  ensureSeeded(db);
-
+export function createApp({ db: rawOrAdaptedDb, onOtpDispatched = null }) {
+  const db =
+    typeof rawOrAdaptedDb?.get === 'function' ? rawOrAdaptedDb : wrapSqliteDatabase(rawOrAdaptedDb);
   const examEventsHub = createExamEventsHub();
   const app = express();
   app.examEventsHub = examEventsHub;
+
+  app.ready = (async () => {
+    await db.ensureInitialized();
+    await ensureSeeded(db);
+  })();
+
   if (config.trustProxy) {
     app.set('trust proxy', 1);
   }
@@ -38,7 +45,7 @@ export function createApp({ db, onOtpDispatched = null }) {
     })
   );
 
-  // Allow Vite dev origin with credentials during development
+  // Allow Vite dev origin or configured production origin with credentials
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     const allowedOrigins = new Set([config.appOrigin, 'http://localhost:5173', 'http://127.0.0.1:5173']);
@@ -58,8 +65,32 @@ export function createApp({ db, onOtpDispatched = null }) {
   app.use(cookieParser());
   app.use(express.json({ limit: '64kb' }));
 
-  app.get('/api/health', (req, res) => {
-    return res.json({ status: 'ok', service: 'aws-digital-treasure-hunt', serverNowMs: Date.now() });
+  app.use(async (_req, _res, next) => {
+    try {
+      await app.ready;
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await db.get('SELECT 1 AS ok');
+      return res.json({
+        status: 'ok',
+        service: 'aws-digital-treasure-hunt',
+        database: db.dialect,
+        serverNowMs: Date.now(),
+      });
+    } catch {
+      return res.status(503).json({
+        status: 'error',
+        service: 'aws-digital-treasure-hunt',
+        database: db.dialect,
+        serverNowMs: Date.now(),
+      });
+    }
   });
 
   app.use('/api/auth', createAuthRouter(db, { onOtpDispatched }));
@@ -70,13 +101,13 @@ export function createApp({ db, onOtpDispatched = null }) {
   const clientDistDir = path.join(ROOT_DIR, 'client', 'dist');
   if (fs.existsSync(clientDistDir)) {
     app.use(express.static(clientDistDir));
-    app.get(/^(?!\/api\/).*/, (req, res) => {
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
       return res.sendFile(path.join(clientDistDir, 'index.html'));
     });
   }
 
   // Global error handler
-  app.use((err, req, res, _next) => {
+  app.use((err, _req, res, _next) => {
     if (err instanceof AppError) {
       return res.status(err.status).json({
         error: err.code,
@@ -93,7 +124,7 @@ export function createApp({ db, onOtpDispatched = null }) {
       });
     }
 
-    if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    if (isUniqueConstraintError(err)) {
       return res.status(409).json({
         error: 'CONSTRAINT_CONFLICT',
         message: 'Duplicate record violates uniqueness constraint.',

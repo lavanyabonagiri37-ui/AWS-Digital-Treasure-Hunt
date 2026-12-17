@@ -3,24 +3,22 @@ services:
     name: aws-digital-treasure-hunt
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: free
     numInstances: 1
     healthCheckPath: /api/health
-    disk:
-      name: treasure-hunt-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: "4000"
-      - key: DB_PATH
-        value: /var/data/treasure-hunt.db
       - key: TRUST_PROXY
         value: "true"
       - key: COOKIE_SECURE
         value: "true"
+      - key: PG_SSL
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
       - key: APP_ORIGIN
         sync: false
       - key: SESSION_SECRET
@@ -32,6 +30,10 @@ services:
       - key: ADMIN_FULL_NAME
         sync: false
       - key: ADMIN_PASSWORD
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
         sync: false
       - key: SMTP_HOST
         sync: false

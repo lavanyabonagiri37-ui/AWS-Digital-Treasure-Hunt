@@ -21,6 +21,8 @@ export function getOrCreateTabId() {
   return tabId;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
 export async function apiFetch(path, { method = 'GET', body, includeTabId = false, keepalive = false, headers = {} } = {}) {
   const reqHeaders = { ...headers };
   if (includeTabId) {
@@ -30,7 +32,8 @@ export async function apiFetch(path, { method = 'GET', body, includeTabId = fals
     reqHeaders['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(path, {
+  const targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${API_BASE_URL}${path}`;
+  const res = await fetch(targetUrl, {
     method,
     credentials: 'include',
     keepalive,

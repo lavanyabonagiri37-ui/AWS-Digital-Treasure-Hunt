@@ -69,8 +69,8 @@ export class AppError extends Error {
   }
 }
 
-export function getQuizSettings(db) {
-  return db.prepare('SELECT * FROM quiz_settings WHERE id = 1').get();
+export async function getQuizSettings(db) {
+  return db.get('SELECT * FROM quiz_settings WHERE id = 1');
 }
 
 export function computeAchievementLevel(score) {
@@ -113,8 +113,8 @@ export function assertQuizAvailable(settings, now = Date.now()) {
 /**
  * Select up to 10 randomized active admin-created questions (prioritizing 1 from each of the 10 AWS categories).
  */
-export function selectTenQuestions(db) {
-  const activeQuestions = db.prepare('SELECT * FROM quiz_questions WHERE is_active = 1').all();
+export async function selectTenQuestions(db) {
+  const activeQuestions = await db.all('SELECT * FROM quiz_questions WHERE is_active = 1');
   if (activeQuestions.length === 0) {
     throw new AppError(
       503,
@@ -159,30 +159,36 @@ export function selectTenQuestions(db) {
   return secureShuffle(chosen);
 }
 
-function createAnswerSlot(db, { attemptId, questionId, questionIndex, startedAt, durationSeconds }) {
+async function createAnswerSlot(db, { attemptId, questionId, questionIndex, startedAt, durationSeconds }) {
   const optionOrder = secureShuffle(['A', 'B', 'C', 'D']);
   const deadlineAt = startedAt + durationSeconds * 1000;
-  db.prepare(`
-    INSERT INTO participant_answers (
+  await db.run(
+    `INSERT INTO participant_answers (
       attempt_id, question_id, question_index, option_order_json,
       status, question_started_at, question_deadline_at
-    ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?)
-  `).run(attemptId, questionId, questionIndex, JSON.stringify(optionOrder), startedAt, deadlineAt);
+    ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?)`,
+    attemptId,
+    questionId,
+    questionIndex,
+    JSON.stringify(optionOrder),
+    startedAt,
+    deadlineAt
+  );
   return { optionOrder, startedAt, deadlineAt };
 }
 
 /**
  * Finalize an attempt and compute authoritative score from database records.
  */
-export function finalizeAttempt(db, attemptId, { status = 'COMPLETED', terminationReason = null, completedAt = Date.now() } = {}) {
-  const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+export async function finalizeAttempt(db, attemptId, { status = 'COMPLETED', terminationReason = null, completedAt = Date.now() } = {}) {
+  const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
   if (!attempt) return null;
   if (attempt.status !== 'IN_PROGRESS') return attempt;
 
   const questionOrder = JSON.parse(attempt.question_order_json);
   const totalQuestions = Math.max(1, questionOrder.length);
 
-  const answers = db.prepare('SELECT * FROM participant_answers WHERE attempt_id = ?').all(attemptId);
+  const answers = await db.all('SELECT * FROM participant_answers WHERE attempt_id = ?', attemptId);
   const correctCount = answers.filter((a) => a.status === 'ANSWERED' && a.is_correct === 1).length;
   const incorrectCount = answers.filter(
     (a) => (a.status === 'ANSWERED' && a.is_correct === 0) || (a.status !== 'ANSWERED' && a.wrong_attempts > 0)
@@ -194,20 +200,19 @@ export function finalizeAttempt(db, attemptId, { status = 'COMPLETED', terminati
   const achievementLevel = computeAchievementLevel(score);
   const totalTimeMs = Math.max(0, completedAt - attempt.started_at);
 
-  db.prepare(`
-    UPDATE quiz_attempts
-    SET status = ?,
-        completed_at = ?,
-        total_time_ms = ?,
-        score = ?,
-        correct_count = ?,
-        incorrect_count = ?,
-        unanswered_count = ?,
-        termination_reason = ?,
-        achievement_level = ?,
-        updated_at = ?
-    WHERE id = ?
-  `).run(
+  await db.run(
+    `UPDATE quiz_attempts
+     SET status = ?,
+         completed_at = ?,
+         total_time_ms = ?,
+         score = ?,
+         correct_count = ?,
+         incorrect_count = ?,
+         unanswered_count = ?,
+         termination_reason = ?,
+         achievement_level = ?,
+         updated_at = ?
+     WHERE id = ?`,
     status,
     completedAt,
     totalTimeMs,
@@ -221,18 +226,17 @@ export function finalizeAttempt(db, attemptId, { status = 'COMPLETED', terminati
     attemptId
   );
 
-  return db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+  return db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
 }
 
 /**
- * Advance expired questions on the server without granting extra time on disconnect or refresh.
+ * Advance or terminate expired questions on the server without granting extra time on disconnect or refresh.
  */
-export function syncAttemptProgress(db, attemptId, now = Date.now()) {
-  const settings = getQuizSettings(db);
+export async function syncAttemptProgress(db, attemptId, now = Date.now()) {
+  const settings = await getQuizSettings(db);
   const durationSeconds = settings.question_duration_seconds || config.defaultQuestionDurationSeconds;
-  const durationMs = durationSeconds * 1000;
 
-  let attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+  let attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
   if (!attempt || attempt.status !== 'IN_PROGRESS') {
     return attempt;
   }
@@ -241,13 +245,14 @@ export function syncAttemptProgress(db, attemptId, now = Date.now()) {
 
   while (attempt.status === 'IN_PROGRESS' && attempt.current_question_index < questionOrder.length) {
     const idx = attempt.current_question_index;
-    const answerRow = db.prepare(
-      'SELECT * FROM participant_answers WHERE attempt_id = ? AND question_index = ?'
-    ).get(attemptId, idx);
+    const answerRow = await db.get(
+      'SELECT * FROM participant_answers WHERE attempt_id = ? AND question_index = ?',
+      attemptId,
+      idx
+    );
 
     if (!answerRow) {
-      // Defensive recovery if slot wasn't created yet
-      createAnswerSlot(db, {
+      await createAnswerSlot(db, {
         attemptId,
         questionId: questionOrder[idx],
         questionIndex: idx,
@@ -259,16 +264,22 @@ export function syncAttemptProgress(db, attemptId, now = Date.now()) {
 
     if (answerRow.status !== 'PENDING') {
       const nextIdx = idx + 1;
-      db.prepare('UPDATE quiz_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?')
-        .run(nextIdx, now, attemptId);
+      await db.run(
+        'UPDATE quiz_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?',
+        nextIdx,
+        now,
+        attemptId
+      );
       if (nextIdx >= questionOrder.length) {
         return finalizeAttempt(db, attemptId, { status: 'COMPLETED', completedAt: now });
       }
-      const nextExisting = db.prepare(
-        'SELECT id FROM participant_answers WHERE attempt_id = ? AND question_index = ?'
-      ).get(attemptId, nextIdx);
+      const nextExisting = await db.get(
+        'SELECT id FROM participant_answers WHERE attempt_id = ? AND question_index = ?',
+        attemptId,
+        nextIdx
+      );
       if (!nextExisting) {
-        createAnswerSlot(db, {
+        await createAnswerSlot(db, {
           attemptId,
           questionId: questionOrder[nextIdx],
           questionIndex: nextIdx,
@@ -276,35 +287,37 @@ export function syncAttemptProgress(db, attemptId, now = Date.now()) {
           durationSeconds,
         });
       }
-      attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       continue;
     }
 
     if (now <= answerRow.question_deadline_at) {
-      // Current question is still active within its server-authoritative deadline
       break;
     }
 
     // Current question deadline has expired without a correct answer -> next question stays locked, attempt immediately TERMINATED
     const expiredAt = answerRow.question_deadline_at;
     const timeoutAt = Math.min(now, expiredAt);
-    db.prepare(`
-      UPDATE participant_answers
-      SET status = 'TIMEOUT',
-          is_correct = 0,
-          points_earned = 0,
-          answered_at = ?,
-          time_spent_ms = ?
-      WHERE id = ? AND status = 'PENDING'
-    `).run(expiredAt, Math.max(0, expiredAt - answerRow.question_started_at), answerRow.id);
+    await db.run(
+      `UPDATE participant_answers
+       SET status = 'TIMEOUT',
+           is_correct = 0,
+           points_earned = 0,
+           answered_at = ?,
+           time_spent_ms = ?
+       WHERE id = ? AND status = 'PENDING'`,
+      expiredAt,
+      Math.max(0, expiredAt - answerRow.question_started_at),
+      answerRow.id
+    );
 
-    const terminatedAttempt = finalizeAttempt(db, attemptId, {
+    const terminatedAttempt = await finalizeAttempt(db, attemptId, {
       status: 'TERMINATED',
       terminationReason: 'QUESTION_TIMEOUT',
       completedAt: timeoutAt,
     });
 
-    insertSecurityEvent(db, {
+    await insertSecurityEvent(db, {
       participantId: attempt.participant_id,
       attemptId,
       eventType: 'QUESTION_TIMEOUT',
@@ -321,21 +334,21 @@ export function syncAttemptProgress(db, attemptId, now = Date.now()) {
     return terminatedAttempt;
   }
 
-  return db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+  return db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
 }
 
 /**
  * Enforce single-session and single-tab locking on an active attempt.
  */
-function enforceAttemptLock(db, attempt, sessionId, tabId, { ipAddress, userAgent }) {
+async function enforceAttemptLock(db, attempt, sessionId, tabId, { ipAddress, userAgent }) {
   const now = Date.now();
   const SESSION_ACTIVE_GRACE_MS = 15 * 60 * 1000;
 
   if (attempt.active_session_id && attempt.active_session_id !== sessionId) {
-    // Check whether the locking session is still valid & unrevoked
-    const otherSession = db.prepare(
-      'SELECT id, revoked_at, expires_at, last_seen_at FROM sessions WHERE id = ?'
-    ).get(attempt.active_session_id);
+    const otherSession = await db.get(
+      'SELECT id, revoked_at, expires_at, last_seen_at FROM sessions WHERE id = ?',
+      attempt.active_session_id
+    );
 
     const otherStillLive =
       otherSession &&
@@ -344,7 +357,7 @@ function enforceAttemptLock(db, attempt, sessionId, tabId, { ipAddress, userAgen
       now - (attempt.last_heartbeat_at || otherSession.last_seen_at) < SESSION_ACTIVE_GRACE_MS;
 
     if (otherStillLive) {
-      insertSecurityEvent(db, {
+      await insertSecurityEvent(db, {
         participantId: attempt.participant_id,
         attemptId: attempt.id,
         eventType: 'CONCURRENT_SESSION',
@@ -367,7 +380,7 @@ function enforceAttemptLock(db, attempt, sessionId, tabId, { ipAddress, userAgen
     attempt.last_heartbeat_at &&
     now - attempt.last_heartbeat_at < 8000
   ) {
-    insertSecurityEvent(db, {
+    await insertSecurityEvent(db, {
       participantId: attempt.participant_id,
       attemptId: attempt.id,
       eventType: 'CONCURRENT_TAB',
@@ -382,14 +395,19 @@ function enforceAttemptLock(db, attempt, sessionId, tabId, { ipAddress, userAgen
     );
   }
 
-  db.prepare(`
-    UPDATE quiz_attempts
-    SET active_session_id = ?,
-        active_tab_id = COALESCE(?, active_tab_id),
-        last_heartbeat_at = ?,
-        updated_at = ?
-    WHERE id = ?
-  `).run(sessionId, tabId || null, now, now, attempt.id);
+  await db.run(
+    `UPDATE quiz_attempts
+     SET active_session_id = ?,
+         active_tab_id = COALESCE(?, active_tab_id),
+         last_heartbeat_at = ?,
+         updated_at = ?
+     WHERE id = ?`,
+    sessionId,
+    tabId || null,
+    now,
+    now,
+    attempt.id
+  );
   return null;
 }
 
@@ -403,11 +421,11 @@ function unwrapCommittedResult(result) {
 /**
  * Compute registered, eligible, waiting, active, and completed participant counts.
  */
-export function getExamParticipantCounts(db, connectedParticipantIds = new Set()) {
-  const settings = getQuizSettings(db);
+export async function getExamParticipantCounts(db, connectedParticipantIds = new Set()) {
+  const settings = await getQuizSettings(db);
   const requireVerified = Boolean(settings?.require_email_verification);
 
-  const rows = db.prepare(`
+  const rows = await db.all(`
     SELECT
       p.id,
       p.email_verified,
@@ -423,7 +441,7 @@ export function getExamParticipantCounts(db, connectedParticipantIds = new Set()
         ORDER BY qa2.id DESC
         LIMIT 1
       )
-  `).all();
+  `);
 
   let registeredCount = rows.length;
   let verifiedCount = 0;
@@ -461,10 +479,10 @@ export function getExamParticipantCounts(db, connectedParticipantIds = new Set()
 /**
  * Organizer starts the exam for all eligible participants at a single authoritative server timestamp.
  */
-export function startExamEvent(db, adminId, { connectedParticipantIds = new Set() } = {}) {
-  return withTransaction(db, () => {
+export async function startExamEvent(db, adminId, { connectedParticipantIds = new Set() } = {}) {
+  return withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
 
     if (settings.exam_status === 'RUNNING') {
       throw new AppError(409, 'EXAM_ALREADY_RUNNING', 'The exam is already running.');
@@ -483,9 +501,9 @@ export function startExamEvent(db, adminId, { connectedParticipantIds = new Set(
       );
     }
 
-    const activeQuestionCount = db
-      .prepare('SELECT COUNT(*) AS cnt FROM quiz_questions WHERE is_active = 1')
-      .get().cnt;
+    const activeQuestionCount = (await tx.get(
+      'SELECT COUNT(*) AS cnt FROM quiz_questions WHERE is_active = 1'
+    )).cnt;
     if (activeQuestionCount === 0) {
       throw new AppError(
         503,
@@ -494,29 +512,34 @@ export function startExamEvent(db, adminId, { connectedParticipantIds = new Set(
       );
     }
 
-    db.prepare(`
-      UPDATE quiz_settings
-      SET exam_status = 'RUNNING',
-          quiz_enabled = 1,
-          exam_started_at = ?,
-          exam_ended_at = NULL,
-          exam_started_by_admin_id = ?,
-          updated_at = ?,
-          updated_by_admin_id = ?
-      WHERE id = 1
-    `).run(now, adminId, now, adminId);
+    await tx.run(
+      `UPDATE quiz_settings
+       SET exam_status = 'RUNNING',
+           quiz_enabled = 1,
+           exam_started_at = ?,
+           exam_ended_at = NULL,
+           exam_started_by_admin_id = ?,
+           updated_at = ?,
+           updated_by_admin_id = ?
+       WHERE id = 1`,
+      now,
+      adminId,
+      now,
+      adminId
+    );
 
-    // Pre-provision Question 1 for all currently waiting/logged-in eligible participants with the exact official start timestamp
     const requireVerified = Boolean(settings.require_email_verification);
     const activeWindowThreshold = now - 10 * 60 * 1000;
-    const activeSessionParticipantRows = db.prepare(`
-      SELECT DISTINCT subject_id AS participant_id
-      FROM sessions
-      WHERE subject_type = 'PARTICIPANT'
-        AND revoked_at IS NULL
-        AND expires_at > ?
-        AND last_seen_at >= ?
-    `).all(now, activeWindowThreshold);
+    const activeSessionParticipantRows = await tx.all(
+      `SELECT DISTINCT subject_id AS participant_id
+       FROM sessions
+       WHERE subject_type = 'PARTICIPANT'
+         AND revoked_at IS NULL
+         AND expires_at > ?
+         AND last_seen_at >= ?`,
+      now,
+      activeWindowThreshold
+    );
 
     const presentIds = new Set([
       ...Array.from(connectedParticipantIds),
@@ -527,33 +550,36 @@ export function startExamEvent(db, adminId, { connectedParticipantIds = new Set(
     let provisionedCount = 0;
 
     for (const participantId of presentIds) {
-      const participant = db
-        .prepare('SELECT id, email_verified, mobile_verified FROM participants WHERE id = ?')
-        .get(participantId);
+      const participant = await tx.get(
+        'SELECT id, email_verified, mobile_verified FROM participants WHERE id = ?',
+        participantId
+      );
       if (!participant) continue;
       if ((requireVerified && !participant.email_verified) || !participant.mobile_verified) continue;
-      if (findConflictingOfficialAttemptParticipant(db, participantId)) continue;
+      if (await findConflictingOfficialAttemptParticipant(tx, participantId)) continue;
 
-      const existingInSession = db
-        .prepare('SELECT id FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ?')
-        .get(participantId, sessionNumber);
+      const existingInSession = await tx.get(
+        'SELECT id FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ?',
+        participantId,
+        sessionNumber
+      );
       if (existingInSession) continue;
 
-      const priorCount = db
-        .prepare('SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ?')
-        .get(participantId).cnt;
+      const priorCount = (await tx.get(
+        'SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ?',
+        participantId
+      )).cnt;
 
-      const selectedQuestions = selectTenQuestions(db);
+      const selectedQuestions = await selectTenQuestions(tx);
       const questionIds = selectedQuestions.map((q) => q.id);
 
-      const insertRes = db.prepare(`
-        INSERT INTO quiz_attempts (
+      const insertRes = await tx.run(
+        `INSERT INTO quiz_attempts (
           participant_id, attempt_number, exam_session_number, status, is_valid_slot,
           question_order_json, current_question_index,
           active_session_id, active_tab_id, last_heartbeat_at,
           started_at, created_at, updated_at
-        ) VALUES (?, ?, ?, 'IN_PROGRESS', 1, ?, 0, NULL, NULL, NULL, ?, ?, ?)
-      `).run(
+        ) VALUES (?, ?, ?, 'IN_PROGRESS', 1, ?, 0, NULL, NULL, NULL, ?, ?, ?) RETURNING id`,
         participantId,
         priorCount + 1,
         sessionNumber,
@@ -564,7 +590,7 @@ export function startExamEvent(db, adminId, { connectedParticipantIds = new Set(
       );
 
       const attemptId = Number(insertRes.lastInsertRowid);
-      createAnswerSlot(db, {
+      await createAnswerSlot(tx, {
         attemptId,
         questionId: questionIds[0],
         questionIndex: 0,
@@ -574,13 +600,12 @@ export function startExamEvent(db, adminId, { connectedParticipantIds = new Set(
       provisionedCount += 1;
     }
 
-    const updatedSettings = getQuizSettings(db);
-    const counts = getExamParticipantCounts(db, connectedParticipantIds);
+    const updatedSettings = await getQuizSettings(tx);
+    const counts = await getExamParticipantCounts(tx, connectedParticipantIds);
 
-    db.prepare(`
-      INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, reason, metadata_json, created_at)
-      VALUES (?, 'START_EXAM', 'quiz_settings', '1', ?, ?, ?)
-    `).run(
+    await tx.run(
+      `INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, reason, metadata_json, created_at)
+       VALUES (?, 'START_EXAM', 'quiz_settings', '1', ?, ?, ?)`,
       adminId,
       'Organizer started the exam',
       JSON.stringify({
@@ -604,10 +629,10 @@ export function startExamEvent(db, adminId, { connectedParticipantIds = new Set(
 /**
  * Organizer ends the running exam and finalizes any remaining in-progress attempts.
  */
-export function endExamEvent(db, adminId, reason = 'Organizer ended the exam') {
-  return withTransaction(db, () => {
+export async function endExamEvent(db, adminId, reason = 'Organizer ended the exam') {
+  return withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
 
     if (settings.exam_status !== 'RUNNING') {
       throw new AppError(
@@ -619,32 +644,35 @@ export function endExamEvent(db, adminId, reason = 'Organizer ended the exam') {
       );
     }
 
-    db.prepare(`
-      UPDATE quiz_settings
-      SET exam_status = 'ENDED',
-          exam_ended_at = ?,
-          exam_ended_by_admin_id = ?,
-          updated_at = ?,
-          updated_by_admin_id = ?
-      WHERE id = 1
-    `).run(now, adminId, now, adminId);
+    await tx.run(
+      `UPDATE quiz_settings
+       SET exam_status = 'ENDED',
+           exam_ended_at = ?,
+           exam_ended_by_admin_id = ?,
+           updated_at = ?,
+           updated_by_admin_id = ?
+       WHERE id = 1`,
+      now,
+      adminId,
+      now,
+      adminId
+    );
 
-    const activeAttempts = db
-      .prepare("SELECT id FROM quiz_attempts WHERE is_valid_slot = 1 AND status = 'IN_PROGRESS'")
-      .all();
+    const activeAttempts = await tx.all(
+      "SELECT id FROM quiz_attempts WHERE is_valid_slot = 1 AND status = 'IN_PROGRESS'"
+    );
 
     for (const row of activeAttempts) {
-      finalizeAttempt(db, row.id, {
+      await finalizeAttempt(tx, row.id, {
         status: 'COMPLETED',
         terminationReason: 'Exam ended by organizer.',
         completedAt: now,
       });
     }
 
-    db.prepare(`
-      INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, reason, metadata_json, created_at)
-      VALUES (?, 'END_EXAM', 'quiz_settings', '1', ?, ?, ?)
-    `).run(
+    await tx.run(
+      `INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, reason, metadata_json, created_at)
+       VALUES (?, 'END_EXAM', 'quiz_settings', '1', ?, ?, ?)`,
       adminId,
       reason,
       JSON.stringify({
@@ -655,7 +683,7 @@ export function endExamEvent(db, adminId, reason = 'Organizer ended the exam') {
     );
 
     return {
-      settings: serializePublicSettings(getQuizSettings(db)),
+      settings: serializePublicSettings(await getQuizSettings(tx)),
       examEndedAt: now,
       finalizedActiveCount: activeAttempts.length,
     };
@@ -665,10 +693,10 @@ export function endExamEvent(db, adminId, reason = 'Organizer ended the exam') {
 /**
  * Prepare the next organizer-controlled exam session after an ended session (respecting max_exam_sessions).
  */
-export function prepareNewExamSession(db, adminId, reason = 'Prepared next exam session') {
-  return withTransaction(db, () => {
+export async function prepareNewExamSession(db, adminId, reason = 'Prepared next exam session') {
+  return withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
 
     if (settings.exam_status === 'RUNNING') {
       throw new AppError(409, 'EXAM_ALREADY_RUNNING', 'End the currently running exam before preparing a new session.');
@@ -688,23 +716,25 @@ export function prepareNewExamSession(db, adminId, reason = 'Prepared next exam 
     }
 
     const nextSession = currentSession + 1;
-    db.prepare(`
-      UPDATE quiz_settings
-      SET exam_status = 'WAITING',
-          exam_session_number = ?,
-          exam_started_at = NULL,
-          exam_ended_at = NULL,
-          exam_started_by_admin_id = NULL,
-          exam_ended_by_admin_id = NULL,
-          updated_at = ?,
-          updated_by_admin_id = ?
-      WHERE id = 1
-    `).run(nextSession, now, adminId);
+    await tx.run(
+      `UPDATE quiz_settings
+       SET exam_status = 'WAITING',
+           exam_session_number = ?,
+           exam_started_at = NULL,
+           exam_ended_at = NULL,
+           exam_started_by_admin_id = NULL,
+           exam_ended_by_admin_id = NULL,
+           updated_at = ?,
+           updated_by_admin_id = ?
+       WHERE id = 1`,
+      nextSession,
+      now,
+      adminId
+    );
 
-    db.prepare(`
-      INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, reason, metadata_json, created_at)
-      VALUES (?, 'NEW_EXAM_SESSION', 'quiz_settings', '1', ?, ?, ?)
-    `).run(
+    await tx.run(
+      `INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, reason, metadata_json, created_at)
+       VALUES (?, 'NEW_EXAM_SESSION', 'quiz_settings', '1', ?, ?, ?)`,
       adminId,
       reason,
       JSON.stringify({ previousSession: currentSession, examSessionNumber: nextSession }),
@@ -712,60 +742,56 @@ export function prepareNewExamSession(db, adminId, reason = 'Prepared next exam 
     );
 
     return {
-      settings: serializePublicSettings(getQuizSettings(db)),
+      settings: serializePublicSettings(await getQuizSettings(tx)),
       examSessionNumber: nextSession,
     };
   });
 }
 
-function findConflictingOfficialAttemptParticipant(db, participantId) {
-  const me = db
-    .prepare(
-      'SELECT id, normalized_email, normalized_mobile, normalized_college_name, normalized_roll_number FROM participants WHERE id = ?'
-    )
-    .get(participantId);
+async function findConflictingOfficialAttemptParticipant(db, participantId) {
+  const me = await db.get(
+    'SELECT id, normalized_email, normalized_mobile, normalized_college_name, normalized_roll_number FROM participants WHERE id = ?',
+    participantId
+  );
   if (!me) return null;
 
-  return db
-    .prepare(`
-      SELECT p.id AS conflicting_participant_id, p.participant_code
-      FROM participants p
-      JOIN quiz_attempts qa ON qa.participant_id = p.id AND qa.is_valid_slot = 1
-      WHERE p.id != ?
-        AND (
-          p.normalized_email = ?
-          OR (? IS NOT NULL AND p.normalized_mobile = ?)
-          OR (? IS NOT NULL AND ? IS NOT NULL AND p.normalized_college_name = ? AND p.normalized_roll_number = ?)
-        )
-      LIMIT 1
-    `)
-    .get(
-      me.id,
-      me.normalized_email,
-      me.normalized_mobile || null,
-      me.normalized_mobile || null,
-      me.normalized_college_name || null,
-      me.normalized_roll_number || null,
-      me.normalized_college_name || null,
-      me.normalized_roll_number || null
-    );
+  const orClauses = ['p.normalized_email = ?'];
+  const params = [me.id, me.normalized_email];
+
+  if (me.normalized_mobile) {
+    orClauses.push('p.normalized_mobile = ?');
+    params.push(me.normalized_mobile);
+  }
+  if (me.normalized_college_name && me.normalized_roll_number) {
+    orClauses.push('(p.normalized_college_name = ? AND p.normalized_roll_number = ?)');
+    params.push(me.normalized_college_name, me.normalized_roll_number);
+  }
+
+  return db.get(
+    `SELECT p.id AS conflicting_participant_id, p.participant_code
+     FROM participants p
+     JOIN quiz_attempts qa ON qa.participant_id = p.id AND qa.is_valid_slot = 1
+     WHERE p.id != ?
+       AND (${orClauses.join(' OR ')})
+     LIMIT 1`,
+    ...params
+  );
 }
 
 /**
  * Start a new attempt or resume an existing in-progress attempt (respecting configurable max_attempts).
  */
-export function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {}) {
-  const result = withTransaction(db, () => {
+export async function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {}) {
+  const result = await withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
     assertQuizAvailable(settings, now);
 
-    const conflicting = findConflictingOfficialAttemptParticipant(db, participant.id);
+    const conflicting = await findConflictingOfficialAttemptParticipant(tx, participant.id);
     if (conflicting) {
-      insertSecurityEvent(db, {
+      await insertSecurityEvent(tx, {
         participantId: participant.id,
         attemptId: null,
-        examSessionNumber: settings.exam_session_number || 1,
         eventType: 'DUPLICATE_ACCOUNT_ATTEMPT_BLOCKED',
         details: {
           conflictingParticipantId: conflicting.conflicting_participant_id,
@@ -784,21 +810,24 @@ export function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {
     }
 
     const sessionNumber = settings.exam_session_number || 1;
-    const inProgress = db.prepare(
-      "SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1"
-    ).get(participant.id);
+    const inProgress = await tx.get(
+      "SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND status = 'IN_PROGRESS' ORDER BY id DESC LIMIT 1",
+      participant.id
+    );
 
     if (inProgress) {
       const wasPreprovisionedUnclaimed = inProgress.active_session_id === null;
-      const lockErr = enforceAttemptLock(db, inProgress, sessionId, tabId, meta);
+      const lockErr = await enforceAttemptLock(tx, inProgress, sessionId, tabId, meta);
       if (lockErr) return { __committedError: lockErr };
-      const synced = syncAttemptProgress(db, inProgress.id, now);
+      const synced = await syncAttemptProgress(tx, inProgress.id, now);
       return { attempt: synced, resumed: !wasPreprovisionedUnclaimed };
     }
 
-    const sessionAttempts = db.prepare(
-      'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ? ORDER BY id DESC'
-    ).all(participant.id, sessionNumber);
+    const sessionAttempts = await tx.all(
+      'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 AND exam_session_number = ? ORDER BY id DESC',
+      participant.id,
+      sessionNumber
+    );
 
     const latestAttempt = sessionAttempts[0];
     if (latestAttempt && (latestAttempt.status === 'TERMINATED' || latestAttempt.status === 'DISQUALIFIED')) {
@@ -833,22 +862,22 @@ export function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {
       );
     }
 
-    const priorCount = db.prepare(
-      'SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ?'
-    ).get(participant.id).cnt;
+    const priorCount = (await tx.get(
+      'SELECT COUNT(*) AS cnt FROM quiz_attempts WHERE participant_id = ?',
+      participant.id
+    )).cnt;
 
-    const selectedQuestions = selectTenQuestions(db);
+    const selectedQuestions = await selectTenQuestions(tx);
     const questionIds = selectedQuestions.map((q) => q.id);
     const durationSeconds = settings.question_duration_seconds || config.defaultQuestionDurationSeconds;
 
-    const insertRes = db.prepare(`
-      INSERT INTO quiz_attempts (
+    const insertRes = await tx.run(
+      `INSERT INTO quiz_attempts (
         participant_id, attempt_number, exam_session_number, status, is_valid_slot,
         question_order_json, current_question_index,
         active_session_id, active_tab_id, last_heartbeat_at,
         started_at, created_at, updated_at
-      ) VALUES (?, ?, ?, 'IN_PROGRESS', 1, ?, 0, ?, ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, 'IN_PROGRESS', 1, ?, 0, ?, ?, ?, ?, ?, ?) RETURNING id`,
       participant.id,
       priorCount + 1,
       sessionNumber,
@@ -862,7 +891,7 @@ export function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {
     );
 
     const attemptId = Number(insertRes.lastInsertRowid);
-    createAnswerSlot(db, {
+    await createAnswerSlot(tx, {
       attemptId,
       questionId: questionIds[0],
       questionIndex: 0,
@@ -870,7 +899,7 @@ export function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {
       durationSeconds,
     });
 
-    const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+    const attempt = await tx.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
     return { attempt, resumed: false };
   });
   return unwrapCommittedResult(result);
@@ -879,17 +908,18 @@ export function startOrResumeAttempt(db, participant, sessionId, tabId, meta = {
 /**
  * Fetch the participant's current question payload (NEVER leaks correct_option or explanation).
  */
-export function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}) {
-  const result = withTransaction(db, () => {
+export async function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}) {
+  const result = await withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
     if (settings.exam_status === 'WAITING') {
       throw new AppError(403, 'EXAM_NOT_STARTED', 'The organizer has not started the exam yet. Please wait.');
     }
 
-    const existing = db.prepare(
-      'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1'
-    ).get(participant.id);
+    const existing = await tx.get(
+      'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1',
+      participant.id
+    );
 
     if (!existing) {
       if (settings.exam_status === 'ENDED') {
@@ -899,7 +929,7 @@ export function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}
     }
 
     if (existing.status === 'IN_PROGRESS' && settings.exam_status === 'ENDED') {
-      const finalized = finalizeAttempt(db, existing.id, {
+      const finalized = await finalizeAttempt(tx, existing.id, {
         status: 'COMPLETED',
         terminationReason: 'Exam ended by organizer.',
         completedAt: settings.exam_ended_at || now,
@@ -913,11 +943,11 @@ export function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}
     }
 
     if (existing.status === 'IN_PROGRESS') {
-      const lockErr = enforceAttemptLock(db, existing, sessionId, tabId, meta);
+      const lockErr = await enforceAttemptLock(tx, existing, sessionId, tabId, meta);
       if (lockErr) return { __committedError: lockErr };
     }
 
-    const attempt = syncAttemptProgress(db, existing.id, now);
+    const attempt = await syncAttemptProgress(tx, existing.id, now);
     if (attempt.status !== 'IN_PROGRESS') {
       return {
         hasAttempt: true,
@@ -929,11 +959,13 @@ export function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}
     }
 
     const idx = attempt.current_question_index;
-    const answerRow = db.prepare(
-      'SELECT * FROM participant_answers WHERE attempt_id = ? AND question_index = ?'
-    ).get(attempt.id, idx);
+    const answerRow = await tx.get(
+      'SELECT * FROM participant_answers WHERE attempt_id = ? AND question_index = ?',
+      attempt.id,
+      idx
+    );
 
-    const question = db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(answerRow.question_id);
+    const question = await tx.get('SELECT * FROM quiz_questions WHERE id = ?', answerRow.question_id);
     const optionOrder = JSON.parse(answerRow.option_order_json);
 
     const optionMap = {
@@ -949,10 +981,10 @@ export function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}
       text: optionMap[origKey],
     }));
 
-    // Progress timeline without leaking correctness
-    const stepRows = db.prepare(
-      'SELECT question_index, status FROM participant_answers WHERE attempt_id = ? ORDER BY question_index ASC'
-    ).all(attempt.id);
+    const stepRows = await tx.all(
+      'SELECT question_index, status FROM participant_answers WHERE attempt_id = ? ORDER BY question_index ASC',
+      attempt.id
+    );
 
     const questionOrder = JSON.parse(attempt.question_order_json);
     const totalQuestions = questionOrder.length;
@@ -1005,14 +1037,15 @@ export function getCurrentQuizState(db, participant, sessionId, tabId, meta = {}
 /**
  * Submit and lock an answer for the active question.
  */
-export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIndex, selectedDisplayIndex }, meta = {}) {
-  const result = withTransaction(db, () => {
+export async function submitQuizAnswer(db, participant, sessionId, tabId, { questionIndex, selectedDisplayIndex }, meta = {}) {
+  const result = await withTransaction(db, async (tx) => {
     const now = Date.now();
-    const settings = getQuizSettings(db);
+    const settings = await getQuizSettings(tx);
     assertQuizAvailable(settings, now);
-    const attempt = db.prepare(
-      'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1'
-    ).get(participant.id);
+    const attempt = await tx.get(
+      'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1',
+      participant.id
+    );
 
     if (!attempt) {
       throw new AppError(404, 'NO_ACTIVE_ATTEMPT', 'No active quiz attempt found.');
@@ -1021,13 +1054,14 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
       throw new AppError(409, 'ATTEMPT_CLOSED', `Quiz attempt is already ${attempt.status}.`);
     }
 
-    const lockErr = enforceAttemptLock(db, attempt, sessionId, tabId, meta);
+    const lockErr = await enforceAttemptLock(tx, attempt, sessionId, tabId, meta);
     if (lockErr) return { __committedError: lockErr };
 
-    // Check the target answer row BEFORE advancing so late submissions are explicitly rejected
-    const targetRow = db.prepare(
-      'SELECT * FROM participant_answers WHERE attempt_id = ? AND question_index = ?'
-    ).get(attempt.id, questionIndex);
+    const targetRow = await tx.get(
+      'SELECT * FROM participant_answers WHERE attempt_id = ? AND question_index = ?',
+      attempt.id,
+      questionIndex
+    );
 
     if (!targetRow || questionIndex !== attempt.current_question_index) {
       throw new AppError(
@@ -1046,7 +1080,7 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
     }
 
     if (now > targetRow.question_deadline_at) {
-      insertSecurityEvent(db, {
+      await insertSecurityEvent(tx, {
         participantId: participant.id,
         attemptId: attempt.id,
         eventType: 'LATE_SUBMISSION',
@@ -1060,8 +1094,7 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
         userAgent: meta.userAgent,
       });
 
-      // Terminate attempt cleanly on QUESTION_TIMEOUT so no next question opens
-      const synced = syncAttemptProgress(db, attempt.id, now);
+      const synced = await syncAttemptProgress(tx, attempt.id, now);
       return {
         __committedError: new AppError(
           409,
@@ -1083,9 +1116,10 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
       throw new AppError(400, 'INVALID_OPTION', 'Selected option is invalid.');
     }
 
-    const question = db
-      .prepare('SELECT correct_option, explanation, option_a, option_b, option_c, option_d FROM quiz_questions WHERE id = ?')
-      .get(targetRow.question_id);
+    const question = await tx.get(
+      'SELECT correct_option, explanation, option_a, option_b, option_c, option_d FROM quiz_questions WHERE id = ?',
+      targetRow.question_id
+    );
     const isCorrect = selectedOriginalOption === question.correct_option ? 1 : 0;
     const timeSpentMs = Math.max(0, now - targetRow.question_started_at);
     const optionMap = {
@@ -1101,19 +1135,18 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
         tried.push(selectedDisplayIndex);
       }
 
-      const updateRes = db.prepare(`
-        UPDATE participant_answers
-        SET selected_original_option = ?,
-            selected_display_index = ?,
-            is_correct = 0,
-            wrong_attempts = 1,
-            tried_options_json = ?,
-            points_earned = 0,
-            status = 'ANSWERED',
-            answered_at = ?,
-            time_spent_ms = ?
-        WHERE id = ? AND status = 'PENDING'
-      `).run(
+      const updateRes = await tx.run(
+        `UPDATE participant_answers
+         SET selected_original_option = ?,
+             selected_display_index = ?,
+             is_correct = 0,
+             wrong_attempts = 1,
+             tried_options_json = ?,
+             points_earned = 0,
+             status = 'ANSWERED',
+             answered_at = ?,
+             time_spent_ms = ?
+         WHERE id = ? AND status = 'PENDING'`,
         selectedOriginalOption,
         selectedDisplayIndex,
         JSON.stringify(tried),
@@ -1126,13 +1159,13 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
         throw new AppError(409, 'ANSWER_ALREADY_LOCKED', 'This question has already been answered and cannot be changed.');
       }
 
-      const terminatedAttempt = finalizeAttempt(db, attempt.id, {
+      const terminatedAttempt = await finalizeAttempt(tx, attempt.id, {
         status: 'TERMINATED',
         terminationReason: 'INCORRECT_ANSWER',
         completedAt: now,
       });
 
-      insertSecurityEvent(db, {
+      await insertSecurityEvent(tx, {
         participantId: participant.id,
         attemptId: attempt.id,
         eventType: 'INCORRECT_ANSWER',
@@ -1159,17 +1192,23 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
 
     const pointsEarned = 10;
 
-    const updateCorrectRes = db.prepare(`
-      UPDATE participant_answers
-      SET selected_original_option = ?,
-          selected_display_index = ?,
-          is_correct = 1,
-          points_earned = ?,
-          status = 'ANSWERED',
-          answered_at = ?,
-          time_spent_ms = ?
-      WHERE id = ? AND status = 'PENDING'
-    `).run(selectedOriginalOption, selectedDisplayIndex, pointsEarned, now, timeSpentMs, targetRow.id);
+    const updateCorrectRes = await tx.run(
+      `UPDATE participant_answers
+       SET selected_original_option = ?,
+           selected_display_index = ?,
+           is_correct = 1,
+           points_earned = ?,
+           status = 'ANSWERED',
+           answered_at = ?,
+           time_spent_ms = ?
+       WHERE id = ? AND status = 'PENDING'`,
+      selectedOriginalOption,
+      selectedDisplayIndex,
+      pointsEarned,
+      now,
+      timeSpentMs,
+      targetRow.id
+    );
 
     if (updateCorrectRes.changes !== 1) {
       throw new AppError(409, 'ANSWER_ALREADY_LOCKED', 'This question has already been answered and cannot be changed.');
@@ -1177,11 +1216,15 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
 
     const questionOrder = JSON.parse(attempt.question_order_json);
     const nextIdx = attempt.current_question_index + 1;
-    db.prepare('UPDATE quiz_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?')
-      .run(nextIdx, now, attempt.id);
+    await tx.run(
+      'UPDATE quiz_attempts SET current_question_index = ?, updated_at = ? WHERE id = ?',
+      nextIdx,
+      now,
+      attempt.id
+    );
 
     if (nextIdx >= questionOrder.length) {
-      const finalized = finalizeAttempt(db, attempt.id, { status: 'COMPLETED', completedAt: now });
+      const finalized = await finalizeAttempt(tx, attempt.id, { status: 'COMPLETED', completedAt: now });
       return {
         accepted: true,
         isCorrect: true,
@@ -1195,7 +1238,7 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
     }
 
     const durationSeconds = settings.question_duration_seconds || config.defaultQuestionDurationSeconds;
-    createAnswerSlot(db, {
+    await createAnswerSlot(tx, {
       attemptId: attempt.id,
       questionId: questionOrder[nextIdx],
       questionIndex: nextIdx,
@@ -1220,25 +1263,25 @@ export function submitQuizAnswer(db, participant, sessionId, tabId, { questionIn
 /**
  * Record a security event (called inside or outside an existing transaction).
  */
-export function insertSecurityEvent(db, { participantId, attemptId, eventType, details = null, ipAddress = null, userAgent = null }) {
+export async function insertSecurityEvent(db, { participantId, attemptId, eventType, details = null, ipAddress = null, userAgent = null }) {
   const now = Date.now();
-  const settings = getQuizSettings(db);
+  const settings = await getQuizSettings(db);
   const maxViolations = settings?.max_violations || config.defaultMaxViolations;
   const examSessionNumber = settings?.exam_session_number || 1;
 
-  // Deduplicate simultaneous focus-loss signals within 350ms,
-  // EXCEPT TAB_SWITCH is never suppressed by a prior WINDOW_BLUR because tab switching triggers immediate termination.
   if (attemptId && eventType === 'WINDOW_BLUR') {
-    const recent = db.prepare(`
-      SELECT id FROM security_events
-      WHERE attempt_id = ?
-        AND event_type IN ('TAB_SWITCH', 'WINDOW_BLUR', 'GOOGLE_SCAN_ATTEMPT', 'SCREENSHOT_ATTEMPT')
-        AND created_at > ?
-      LIMIT 1
-    `).get(attemptId, now - 350);
+    const recent = await db.get(
+      `SELECT id FROM security_events
+       WHERE attempt_id = ?
+         AND event_type IN ('TAB_SWITCH', 'WINDOW_BLUR', 'GOOGLE_SCAN_ATTEMPT', 'SCREENSHOT_ATTEMPT')
+         AND created_at > ?
+       LIMIT 1`,
+      attemptId,
+      now - 350
+    );
 
     if (recent) {
-      const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       return {
         deduplicated: true,
         violationCount: attempt?.violation_count || 0,
@@ -1248,18 +1291,19 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
     }
   }
 
-  // Deduplicate rapid repeated SCREENSHOT_ATTEMPT (e.g. PrintScreen keydown + keyup) and upgrade simultaneous WINDOW_BLUR -> SCREENSHOT_ATTEMPT
   if (attemptId && eventType === 'SCREENSHOT_ATTEMPT') {
-    const recentShot = db.prepare(`
-      SELECT id FROM security_events
-      WHERE attempt_id = ?
-        AND event_type = 'SCREENSHOT_ATTEMPT'
-        AND created_at > ?
-      LIMIT 1
-    `).get(attemptId, now - 500);
+    const recentShot = await db.get(
+      `SELECT id FROM security_events
+       WHERE attempt_id = ?
+         AND event_type = 'SCREENSHOT_ATTEMPT'
+         AND created_at > ?
+       LIMIT 1`,
+      attemptId,
+      now - 500
+    );
 
     if (recentShot) {
-      const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       return {
         deduplicated: true,
         violationCount: attempt?.violation_count || 0,
@@ -1268,15 +1312,17 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
       };
     }
 
-    const recentBlur = db.prepare(`
-      SELECT id, details_json FROM security_events
-      WHERE attempt_id = ?
-        AND event_type = 'WINDOW_BLUR'
-        AND counts_as_violation = 1
-        AND created_at > ?
-      ORDER BY created_at DESC
-      LIMIT 1
-    `).get(attemptId, now - 500);
+    const recentBlur = await db.get(
+      `SELECT id, details_json FROM security_events
+       WHERE attempt_id = ?
+         AND event_type = 'WINDOW_BLUR'
+         AND counts_as_violation = 1
+         AND created_at > ?
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      attemptId,
+      now - 500
+    );
 
     if (recentBlur) {
       let mergedDetails = details ? { ...details } : {};
@@ -1290,15 +1336,17 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
         mergedDetails.upgradedFrom = 'WINDOW_BLUR';
       }
 
-      db.prepare(`
-        UPDATE security_events
-        SET event_type = 'SCREENSHOT_ATTEMPT',
-            severity = 'HIGH',
-            details_json = ?
-        WHERE id = ?
-      `).run(JSON.stringify(mergedDetails), recentBlur.id);
+      await db.run(
+        `UPDATE security_events
+         SET event_type = 'SCREENSHOT_ATTEMPT',
+             severity = 'HIGH',
+             details_json = ?
+         WHERE id = ?`,
+        JSON.stringify(mergedDetails),
+        recentBlur.id
+      );
 
-      const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       return {
         deduplicated: false,
         upgradedFromBlur: true,
@@ -1310,16 +1358,18 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
   }
 
   if (attemptId && eventType === 'TAB_SWITCH') {
-    const recentTab = db.prepare(`
-      SELECT id FROM security_events
-      WHERE attempt_id = ?
-        AND event_type = 'TAB_SWITCH'
-        AND created_at > ?
-      LIMIT 1
-    `).get(attemptId, now - 350);
+    const recentTab = await db.get(
+      `SELECT id FROM security_events
+       WHERE attempt_id = ?
+         AND event_type = 'TAB_SWITCH'
+         AND created_at > ?
+       LIMIT 1`,
+      attemptId,
+      now - 350
+    );
 
     if (recentTab) {
-      const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       if (attempt?.status === 'TERMINATED') {
         return {
           deduplicated: true,
@@ -1331,18 +1381,19 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
     }
   }
 
-  // Deduplicate rapid repeated GOOGLE_SCAN_ATTEMPT signals and upgrade simultaneous WINDOW_BLUR -> GOOGLE_SCAN_ATTEMPT without double-striking
   if (attemptId && eventType === 'GOOGLE_SCAN_ATTEMPT') {
-    const recentScan = db.prepare(`
-      SELECT id FROM security_events
-      WHERE attempt_id = ?
-        AND event_type = 'GOOGLE_SCAN_ATTEMPT'
-        AND created_at > ?
-      LIMIT 1
-    `).get(attemptId, now - 800);
+    const recentScan = await db.get(
+      `SELECT id FROM security_events
+       WHERE attempt_id = ?
+         AND event_type = 'GOOGLE_SCAN_ATTEMPT'
+         AND created_at > ?
+       LIMIT 1`,
+      attemptId,
+      now - 800
+    );
 
     if (recentScan) {
-      const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       return {
         deduplicated: true,
         violationCount: attempt?.violation_count || 0,
@@ -1351,15 +1402,17 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
       };
     }
 
-    const recentBlur = db.prepare(`
-      SELECT id, details_json FROM security_events
-      WHERE attempt_id = ?
-        AND event_type = 'WINDOW_BLUR'
-        AND counts_as_violation = 1
-        AND created_at > ?
-      ORDER BY created_at DESC
-      LIMIT 1
-    `).get(attemptId, now - 500);
+    const recentBlur = await db.get(
+      `SELECT id, details_json FROM security_events
+       WHERE attempt_id = ?
+         AND event_type = 'WINDOW_BLUR'
+         AND counts_as_violation = 1
+         AND created_at > ?
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      attemptId,
+      now - 500
+    );
 
     if (recentBlur) {
       let mergedDetails = details ? { ...details } : {};
@@ -1373,15 +1426,17 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
         mergedDetails.upgradedFrom = 'WINDOW_BLUR';
       }
 
-      db.prepare(`
-        UPDATE security_events
-        SET event_type = 'GOOGLE_SCAN_ATTEMPT',
-            severity = 'HIGH',
-            details_json = ?
-        WHERE id = ?
-      `).run(JSON.stringify(mergedDetails), recentBlur.id);
+      await db.run(
+        `UPDATE security_events
+         SET event_type = 'GOOGLE_SCAN_ATTEMPT',
+             severity = 'HIGH',
+             details_json = ?
+         WHERE id = ?`,
+        JSON.stringify(mergedDetails),
+        recentBlur.id
+      );
 
-      const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+      const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
       return {
         deduplicated: false,
         upgradedFromBlur: true,
@@ -1399,12 +1454,11 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
       ? 'MEDIUM'
       : 'LOW';
 
-  db.prepare(`
-    INSERT INTO security_events (
+  await db.run(
+    `INSERT INTO security_events (
       participant_id, attempt_id, exam_session_number, event_type, severity,
       counts_as_violation, details_json, ip_address, user_agent, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     participantId || null,
     attemptId || null,
     examSessionNumber,
@@ -1421,7 +1475,7 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
     return { deduplicated: false, violationCount: 0, maxViolations, terminated: false };
   }
 
-  const attempt = db.prepare('SELECT * FROM quiz_attempts WHERE id = ?').get(attemptId);
+  const attempt = await db.get('SELECT * FROM quiz_attempts WHERE id = ?', attemptId);
   if (!attempt || attempt.status !== 'IN_PROGRESS') {
     return {
       deduplicated: false,
@@ -1437,16 +1491,20 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
     const shouldTerminate = isTabSwitch || newCount >= maxViolations;
     const isFlagged = shouldTerminate || newCount >= Math.max(1, maxViolations - 1) ? 1 : attempt.is_flagged;
 
-    db.prepare(`
-      UPDATE quiz_attempts
-      SET violation_count = ?,
-          is_flagged = ?,
-          updated_at = ?
-      WHERE id = ?
-    `).run(newCount, isFlagged, now, attemptId);
+    await db.run(
+      `UPDATE quiz_attempts
+       SET violation_count = ?,
+           is_flagged = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      newCount,
+      isFlagged,
+      now,
+      attemptId
+    );
 
     if (shouldTerminate) {
-      finalizeAttempt(db, attemptId, {
+      await finalizeAttempt(db, attemptId, {
         status: 'TERMINATED',
         terminationReason: isTabSwitch
           ? 'Exam immediately terminated due to tab switch violation.'
@@ -1470,7 +1528,7 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
   }
 
   if (HIGH_SEVERITY_EVENTS.has(eventType)) {
-    db.prepare('UPDATE quiz_attempts SET is_flagged = 1, updated_at = ? WHERE id = ?').run(now, attemptId);
+    await db.run('UPDATE quiz_attempts SET is_flagged = 1, updated_at = ? WHERE id = ?', now, attemptId);
   }
 
   return {
@@ -1481,18 +1539,19 @@ export function insertSecurityEvent(db, { participantId, attemptId, eventType, d
   };
 }
 
-export function recordParticipantSecurityEvent(db, participant, { eventType, details, ipAddress, userAgent }) {
-  return withTransaction(db, () => {
-    const settings = getQuizSettings(db);
+export async function recordParticipantSecurityEvent(db, participant, { eventType, details, ipAddress, userAgent }) {
+  return withTransaction(db, async (tx) => {
+    const settings = await getQuizSettings(tx);
     if (settings.exam_status === 'WAITING') {
       throw new AppError(403, 'EXAM_NOT_STARTED', 'The organizer has not started the exam yet. Please wait.');
     }
 
-    const attempt = db.prepare(
-      'SELECT id FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1'
-    ).get(participant.id);
+    const attempt = await tx.get(
+      'SELECT id FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1',
+      participant.id
+    );
 
-    return insertSecurityEvent(db, {
+    return insertSecurityEvent(tx, {
       participantId: participant.id,
       attemptId: attempt?.id || null,
       eventType,
@@ -1506,21 +1565,22 @@ export function recordParticipantSecurityEvent(db, participant, { eventType, det
 /**
  * Fetch final quiz results for a participant. Only reveals answer breakdown if completed AND allowed by admin.
  */
-export function getParticipantResults(db, participant) {
-  const settings = getQuizSettings(db);
+export async function getParticipantResults(db, participant) {
+  const settings = await getQuizSettings(db);
   if (settings.exam_status === 'WAITING') {
     throw new AppError(403, 'EXAM_NOT_STARTED', 'The organizer has not started the exam yet. Please wait.');
   }
-  const attempt = db.prepare(
-    'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1'
-  ).get(participant.id);
+  const attempt = await db.get(
+    'SELECT * FROM quiz_attempts WHERE participant_id = ? AND is_valid_slot = 1 ORDER BY id DESC LIMIT 1',
+    participant.id
+  );
 
   if (!attempt) {
     throw new AppError(404, 'NO_ATTEMPT', 'No quiz attempt found for this participant.');
   }
 
   if (attempt.status === 'IN_PROGRESS') {
-    const synced = withTransaction(db, () => syncAttemptProgress(db, attempt.id, Date.now()));
+    const synced = await withTransaction(db, (tx) => syncAttemptProgress(tx, attempt.id, Date.now()));
     if (synced.status === 'IN_PROGRESS') {
       throw new AppError(409, 'ATTEMPT_IN_PROGRESS', 'Quiz is still in progress. Results are unavailable until completion.');
     }
@@ -1530,13 +1590,13 @@ export function getParticipantResults(db, participant) {
   return buildResultsPayload(db, participant, attempt, settings);
 }
 
-function buildResultsPayload(db, participant, attempt, settings) {
+async function buildResultsPayload(db, participant, attempt, settings) {
   const allowReview = Boolean(settings.allow_answer_review);
   let answerReview = null;
 
   if (allowReview) {
-    const rows = db.prepare(`
-      SELECT
+    const rows = await db.all(
+      `SELECT
         pa.question_index,
         pa.option_order_json,
         pa.selected_original_option,
@@ -1555,8 +1615,9 @@ function buildResultsPayload(db, participant, attempt, settings) {
       FROM participant_answers pa
       JOIN quiz_questions qq ON qq.id = pa.question_id
       WHERE pa.attempt_id = ?
-      ORDER BY pa.question_index ASC
-    `).all(attempt.id);
+      ORDER BY pa.question_index ASC`,
+      attempt.id
+    );
 
     answerReview = rows.map((r) => {
       const optionMap = { A: r.option_a, B: r.option_b, C: r.option_c, D: r.option_d };

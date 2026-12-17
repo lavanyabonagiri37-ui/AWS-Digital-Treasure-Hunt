@@ -123,7 +123,14 @@ export default function AdminDashboardPage() {
         navigate('/admin/login', { replace: true });
         return;
       }
-      setBanner({ type: 'error', text: err.message });
+      if (err.name === 'TypeError') {
+        setBanner({
+          type: 'error',
+          text: 'Unable to reach the backend API server. Verify the server is running and check /api/health.',
+        });
+      } else {
+        setBanner({ type: 'error', text: err.message });
+      }
     } finally {
       setLoading(false);
     }
