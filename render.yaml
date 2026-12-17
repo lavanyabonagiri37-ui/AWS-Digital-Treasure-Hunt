@@ -7,6 +7,7 @@ services:
     numInstances: 1
     healthCheckPath: /api/health
     envVars:
+      # --- Core Production Runtime (Pre-configured) ---
       - key: NODE_ENV
         value: production
       - key: PORT
@@ -17,12 +18,24 @@ services:
         value: "true"
       - key: PG_SSL
         value: "true"
+
+      # --- Session & OTP Security Policies ---
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: OTP_RESEND_COOLDOWN_MS
+        value: "60000"
+      - key: MAX_OTP_RESENDS
+        value: "5"
+      - key: MAX_OTP_ATTEMPTS
+        value: "5"
+
+      # --- REQUIRED: Supabase PostgreSQL & Public App URL ---
       - key: DATABASE_URL
         sync: false
       - key: APP_ORIGIN
         sync: false
-      - key: SESSION_SECRET
-        generateValue: true
+
+      # --- REQUIRED: Initial Administrator Credentials ---
       - key: ADMIN_USERNAME
         sync: false
       - key: ADMIN_EMAIL
@@ -31,25 +44,50 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
-      - key: BREVO_API_KEY
-        sync: false
-      - key: RESEND_API_KEY
-        sync: false
+
+      # --- REQUIRED: Email OTP Provider (Gmail SMTP default; change host/port for Brevo SMTP) ---
       - key: SMTP_HOST
-        sync: false
+        value: smtp.gmail.com
       - key: SMTP_PORT
-        value: "587"
+        value: "465"
       - key: SMTP_SECURE
-        value: "false"
+        value: "true"
       - key: SMTP_USER
         sync: false
       - key: SMTP_PASS
         sync: false
       - key: SMTP_FROM
         sync: false
+
+      # --- REQUIRED: Mobile OTP Provider (Message Central VerifyNow V3 - preferred) ---
+      - key: SMS_PROVIDER
+        value: messagecentral
+      - key: MESSAGECENTRAL_CUSTOMER_ID
+        sync: false
+      - key: MESSAGECENTRAL_AUTH_TOKEN
+        sync: false
+      # Optional: Base64-encoded account password for dynamic /auth/v1/authentication/token refresh
+      - key: MESSAGECENTRAL_AUTH_KEY
+        value: ""
+      - key: MESSAGECENTRAL_EMAIL
+        value: ""
+      - key: MESSAGECENTRAL_OTP_LENGTH
+        value: "6"
+      - key: MESSAGECENTRAL_BASE_URL
+        value: https://cpaas.messagecentral.com
+
+      # --- OPTIONAL: Alternative Twilio SMS (leave blank when using Message Central) ---
+      - key: TWILIO_ACCOUNT_SID
+        value: ""
+      - key: TWILIO_AUTH_TOKEN
+        value: ""
+      - key: TWILIO_FROM_NUMBER
+        value: ""
+
+      # --- OPTIONAL: Alternative SMS JSON Webhook Relay (leave blank when using Message Central) ---
       - key: SMS_WEBHOOK_URL
-        sync: false
+        value: ""
       - key: SMS_API_KEY
-        sync: false
+        value: ""
       - key: SMS_TIMEOUT_MS
         value: "10000"
