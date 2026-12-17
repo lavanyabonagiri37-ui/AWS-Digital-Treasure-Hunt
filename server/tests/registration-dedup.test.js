@@ -7,12 +7,12 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/app.js';
-import { config } from '../src/config.js';
+import { config, validateStartupConfiguration } from '../src/config.js';
 import { convertSqlPlaceholdersToPostgres, createDatabase } from '../src/db/database.js';
 import { initializeSchema } from '../src/db/schema.js';
 import { hashPassword } from '../src/utils/crypto.js';
 import { sendVerificationEmail } from '../src/utils/email.js';
-import { sendMobileOtpSms } from '../src/utils/sms.js';
+import { sendMobileOtpSms, verifyMobileOtpSms } from '../src/utils/sms.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..', '..');
@@ -561,7 +561,7 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
   console.error = (...args) => capturedLogs.push(args.join(' '));
 
   try {
-    // 1. SMS unconfigured fails clearly with 503 SMS_NOT_CONFIGURED (when neither webhookUrl nor test observer is provided)
+    // 1. SMS unconfigured fails clearly with 503 SMS_NOT_CONFIGURED
     await assert.rejects(
       () =>
         sendMobileOtpSms({
@@ -570,12 +570,17 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
           fullName: 'Ops Tester',
           participantCode: 'OPS-1',
           otpCode: '654321',
+          provider: '',
+          messageCentralConfig: {},
+          twilioAccountSid: '',
+          twilioAuthToken: '',
+          twilioFromNumber: '',
           webhookUrl: '',
         }),
       (err) => err.status === 503 && err.code === 'SMS_NOT_CONFIGURED'
     );
 
-    // 2. SMS HTTP 500 throws 502 SMS_DELIVERY_FAILED without leaking OTP or API key
+    // 1b. Incomplete Twilio config fails with 503 SMS_CONFIG_INCOMPLETE
     await assert.rejects(
       () =>
         sendMobileOtpSms({
@@ -584,6 +589,77 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
           fullName: 'Ops Tester',
           participantCode: 'OPS-1',
           otpCode: '654321',
+          provider: 'twilio',
+          messageCentralConfig: {},
+          twilioAccountSid: 'AC12345',
+          twilioAuthToken: '',
+          twilioFromNumber: '',
+          webhookUrl: '',
+        }),
+      (err) => err.status === 503 && err.code === 'SMS_CONFIG_INCOMPLETE'
+    );
+
+    // 1c. Twilio Programmable SMS REST API succeeds and fails properly without leaking secrets
+    const twilioOk = await sendMobileOtpSms({
+      toMobile: '+919876543210',
+      toEmail: 'ops@college.edu',
+      fullName: 'Ops Tester',
+      participantCode: 'OPS-1',
+      otpCode: '654321',
+      provider: 'twilio',
+      messageCentralConfig: {},
+      twilioAccountSid: 'AC00000000000000000000000000000000',
+      twilioAuthToken: 'twilio-secret-auth-token',
+      twilioFromNumber: '+15005550006',
+      webhookUrl: '',
+      fetchImpl: async (url, init) => {
+        assert.ok(url.includes('/Accounts/AC00000000000000000000000000000000/Messages.json'));
+        assert.equal(init.headers['Content-Type'], 'application/x-www-form-urlencoded');
+        assert.ok(init.headers.Authorization.startsWith('Basic '));
+        assert.ok(init.body.includes('To=%2B919876543210'));
+        assert.ok(init.body.includes('From=%2B15005550006'));
+        return { ok: true, status: 201 };
+      },
+    });
+    assert.equal(twilioOk.deliveredVia, 'twilio-sms');
+
+    await assert.rejects(
+      () =>
+        sendMobileOtpSms({
+          toMobile: '+919876543210',
+          toEmail: 'ops@college.edu',
+          fullName: 'Ops Tester',
+          participantCode: 'OPS-1',
+          otpCode: '654321',
+          provider: 'twilio',
+          messageCentralConfig: {},
+          twilioAccountSid: 'AC00000000000000000000000000000000',
+          twilioAuthToken: 'twilio-secret-auth-token',
+          twilioFromNumber: '+15005550006',
+          webhookUrl: '',
+          fetchImpl: async () => ({ ok: false, status: 400 }),
+        }),
+      (err) =>
+        err.status === 502 &&
+        err.code === 'SMS_DELIVERY_FAILED' &&
+        !err.message.includes('654321') &&
+        !err.message.includes('twilio-secret-auth-token')
+    );
+
+    // 2. Webhook SMS HTTP 500 throws 502 SMS_DELIVERY_FAILED without leaking OTP or API key
+    await assert.rejects(
+      () =>
+        sendMobileOtpSms({
+          toMobile: '+919876543210',
+          toEmail: 'ops@college.edu',
+          fullName: 'Ops Tester',
+          participantCode: 'OPS-1',
+          otpCode: '654321',
+          provider: 'webhook',
+          messageCentralConfig: {},
+          twilioAccountSid: '',
+          twilioAuthToken: '',
+          twilioFromNumber: '',
           webhookUrl: 'https://sms.example.invalid/send',
           apiKey: 'super-secret-sms-key',
           fetchImpl: async () => ({ ok: false, status: 500 }),
@@ -595,7 +671,7 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
         !err.message.includes('super-secret-sms-key')
     );
 
-    // 3. SMS timeout throws 504 SMS_DELIVERY_TIMEOUT
+    // 3. Webhook SMS timeout throws 504 SMS_DELIVERY_TIMEOUT
     await assert.rejects(
       () =>
         sendMobileOtpSms({
@@ -604,6 +680,11 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
           fullName: 'Ops Tester',
           participantCode: 'OPS-1',
           otpCode: '654321',
+          provider: 'webhook',
+          messageCentralConfig: {},
+          twilioAccountSid: '',
+          twilioAuthToken: '',
+          twilioFromNumber: '',
           webhookUrl: 'https://sms.example.invalid/send',
           apiKey: 'super-secret-sms-key',
           fetchImpl: async () => {
@@ -615,13 +696,18 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
       (err) => err.status === 504 && err.code === 'SMS_DELIVERY_TIMEOUT'
     );
 
-    // 4. SMS HTTP 200 succeeds cleanly
+    // 4. Webhook SMS HTTP 200 succeeds cleanly
     const smsOk = await sendMobileOtpSms({
       toMobile: '+919876543210',
       toEmail: 'ops@college.edu',
       fullName: 'Ops Tester',
       participantCode: 'OPS-1',
       otpCode: '654321',
+      provider: 'webhook',
+      messageCentralConfig: {},
+      twilioAccountSid: '',
+      twilioAuthToken: '',
+      twilioFromNumber: '',
       webhookUrl: 'https://sms.example.invalid/send',
       apiKey: 'super-secret-sms-key',
       fetchImpl: async (_url, init) => {
@@ -632,7 +718,7 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
     });
     assert.equal(smsOk.deliveredVia, 'sms-webhook');
 
-    // 5. Email unconfigured fails clearly with 503 SMTP_NOT_CONFIGURED; SMTP failure throws 502 EMAIL_DELIVERY_FAILED
+    // 5. Email unconfigured fails clearly with 503 SMTP_NOT_CONFIGURED; incomplete SMTP throws 503 SMTP_CONFIG_INCOMPLETE; SMTP failure throws 502 EMAIL_DELIVERY_FAILED
     await assert.rejects(
       () =>
         sendVerificationEmail({
@@ -642,8 +728,23 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
           verificationUrl: 'https://app.example/verify-email?token=tok123',
           verificationCode: '123456',
           smtpConfig: { host: '' },
+          emailApiConfig: {},
         }),
       (err) => err.status === 503 && err.code === 'SMTP_NOT_CONFIGURED'
+    );
+
+    await assert.rejects(
+      () =>
+        sendVerificationEmail({
+          toEmail: 'ops@college.edu',
+          fullName: 'Ops Tester',
+          participantCode: 'OPS-1',
+          verificationUrl: 'https://app.example/verify-email?token=tok123',
+          verificationCode: '123456',
+          smtpConfig: { host: 'smtp-relay.brevo.com', port: 587, user: '', pass: '' },
+          emailApiConfig: {},
+        }),
+      (err) => err.status === 503 && err.code === 'SMTP_CONFIG_INCOMPLETE'
     );
 
     await assert.rejects(
@@ -701,11 +802,19 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
     });
     assert.equal(resendOk.deliveredVia, 'resend-api');
 
-    // 7. Registration against unconfigured app fails cleanly (503) and rolls back unverified row (no ghost lockout)
+    // 7. Registration failure rolls back unverified row cleanly (never sends real network mail/SMS in tests)
     const db = createDatabase(':memory:');
-    const appNoDelivery = createApp({ db });
+    const appDeliveryFail = createApp({
+      db,
+      onOtpDispatched: () => {},
+      smsFetchImpl: async () => ({
+        ok: false,
+        status: 503,
+        json: async () => ({ responseCode: 503, message: 'GATEWAY_UNAVAILABLE' }),
+      }),
+    });
     try {
-      const client = new CookieClient(appNoDelivery);
+      const client = new CookieClient(appDeliveryFail);
       const health = await client.request('/api/health');
       assert.equal(health.status, 200);
       assert.equal(health.data.status, 'ok');
@@ -725,18 +834,15 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
           password: 'StrongPassword!2026',
         },
       });
-      assert.equal(failReg.status, 503);
-      assert.equal(
-        failReg.data.error === 'SMTP_NOT_CONFIGURED' || failReg.data.error === 'SMS_NOT_CONFIGURED',
-        true
-      );
+      assert.equal(failReg.status, 502);
+      assert.equal(failReg.data.error, 'SMS_DELIVERY_FAILED');
       assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM participants').get().cnt, 0);
     } finally {
-      appNoDelivery.examEventsHub?.closeAll();
+      appDeliveryFail.examEventsHub?.closeAll();
       db.close();
     }
 
-    // 8. Verify PostgreSQL placeholder rewrite and initial schema migration SQL
+    // 8. Verify PostgreSQL placeholder rewrite and initial/followup schema migration SQL
     assert.equal(
       convertSqlPlaceholdersToPostgres("SELECT * FROM participants WHERE status = 'What?' AND id = ? AND code = ?"),
       "SELECT * FROM participants WHERE status = 'What?' AND id = $1 AND code = $2"
@@ -745,28 +851,70 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
       path.join(ROOT_DIR, 'server/src/db/migrations/001_initial_postgres.sql'),
       'utf8'
     );
+    const pgMigration002Sql = fs.readFileSync(
+      path.join(ROOT_DIR, 'server/src/db/migrations/002_otp_resend_limits.sql'),
+      'utf8'
+    );
     assert.ok(pgMigrationSql.includes('GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY'));
     assert.ok(pgMigrationSql.includes('idx_unique_participants_college_roll'));
     assert.ok(pgMigrationSql.includes('idx_unique_verified_mobile'));
     assert.ok(pgMigrationSql.includes('BIGINT NOT NULL'));
+    assert.ok(pgMigration002Sql.includes('email_otp_resend_count'));
+    assert.ok(pgMigration002Sql.includes('mobile_otp_resend_count'));
 
-    // 9. Verify logs never contained any OTP or API secrets
+    // 9. Verify startup configuration validator reports errors/warnings cleanly without leaking secrets
+    const badProd = validateStartupConfiguration({
+      isProd: true,
+      sessionSecret: 'dev-only-treasure-hunt-session-secret-change-in-prod',
+      adminSeed: { password: 'ChangeMe!AwsHunt2026' },
+      databaseUrl: '',
+      cookieSecure: false,
+      smtp: { host: 'smtp-relay.brevo.com', port: 587, user: '', pass: '' },
+      emailApi: {},
+      sms: { twilioAccountSid: '', twilioAuthToken: '', twilioFromNumber: '', webhookUrl: '' },
+    });
+    assert.equal(badProd.ok, false);
+    assert.ok(badProd.errors.some((e) => e.includes('SESSION_SECRET')));
+    assert.equal(badProd.emailProvider, 'NONE');
+    assert.equal(badProd.smsProvider, 'NONE');
+
+    const goodProd = validateStartupConfiguration({
+      isProd: true,
+      sessionSecret: 'a'.repeat(64),
+      adminSeed: { password: 'VeryStrongUniquePassword!99' },
+      databaseUrl: 'postgresql://user:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres',
+      cookieSecure: true,
+      smtp: { host: 'smtp-relay.brevo.com', port: 587, user: 'login@brevo.com', pass: 'xsmtpsib-secret' },
+      emailApi: {},
+      sms: { twilioAccountSid: 'AC123', twilioAuthToken: 'tok', twilioFromNumber: '+15005550006', webhookUrl: '' },
+    });
+    assert.equal(goodProd.ok, true);
+    assert.equal(goodProd.errors.length, 0);
+    assert.equal(goodProd.warnings.length, 0);
+    assert.equal(goodProd.emailProvider, 'SMTP (smtp-relay.brevo.com:587)');
+    assert.equal(goodProd.smsProvider, 'TWILIO_SMS');
+
+    // 10. Verify logs never contained any OTP or API secrets
     const allLogText = capturedLogs.join('\n');
     assert.equal(allLogText.includes('654321'), false);
     assert.equal(allLogText.includes('123456'), false);
     assert.equal(allLogText.includes('super-secret-sms-key'), false);
+    assert.equal(allLogText.includes('twilio-secret-auth-token'), false);
     assert.equal(allLogText.includes('brevo-secret-key'), false);
     assert.equal(allLogText.includes('resend-secret-key'), false);
 
-    // 10. Verify Render Free configuration, Dockerfile, DEPLOYMENT.md, and .env.example alignment
+    // 11. Verify Render Free configuration, Dockerfile, DEPLOYMENT.md, and .env.example alignment
     const envExample = fs.readFileSync(path.join(ROOT_DIR, '.env.example'), 'utf8');
     assert.equal(envExample.includes('ALLOW_DEV_EMAIL_PREVIEW'), false);
     assert.ok(envExample.includes('DATABASE_URL='));
-    assert.ok(envExample.includes('BREVO_API_KEY='));
-    assert.ok(envExample.includes('RESEND_API_KEY='));
+    assert.ok(envExample.includes('SMTP_HOST=smtp.gmail.com'));
+    assert.ok(envExample.includes('SMS_PROVIDER=messagecentral'));
+    assert.ok(envExample.includes('MESSAGECENTRAL_CUSTOMER_ID='));
+    assert.ok(envExample.includes('MESSAGECENTRAL_AUTH_TOKEN='));
+    assert.ok(envExample.includes('MESSAGECENTRAL_AUTH_KEY='));
+    assert.ok(envExample.includes('TWILIO_ACCOUNT_SID='));
     assert.ok(envExample.includes('SMS_WEBHOOK_URL='));
-    assert.ok(envExample.includes('SMS_API_KEY='));
-    assert.ok(envExample.includes('SMTP_HOST='));
+    assert.ok(envExample.includes('OTP_RESEND_COOLDOWN_MS='));
 
     const renderYaml = fs.readFileSync(path.join(ROOT_DIR, 'render.yaml'), 'utf8');
     assert.ok(renderYaml.includes('runtime: docker'));
@@ -777,6 +925,10 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
     assert.ok(renderYaml.includes('key: TRUST_PROXY'));
     assert.ok(renderYaml.includes('key: COOKIE_SECURE'));
     assert.ok(renderYaml.includes('key: APP_ORIGIN'));
+    assert.ok(renderYaml.includes('value: smtp.gmail.com'));
+    assert.ok(renderYaml.includes('value: messagecentral'));
+    assert.ok(renderYaml.includes('key: MESSAGECENTRAL_CUSTOMER_ID'));
+    assert.ok(renderYaml.includes('key: MESSAGECENTRAL_AUTH_TOKEN'));
     assert.ok(fs.existsSync(path.join(ROOT_DIR, 'DEPLOYMENT.md')));
 
     const dockerfile = fs.readFileSync(path.join(ROOT_DIR, 'Dockerfile'), 'utf8');
@@ -784,5 +936,378 @@ test('Production OTP delivery checks: SMTP/SMS error handling, timeout, non-expo
   } finally {
     console.log = origLog;
     console.error = origErr;
+  }
+});
+
+test('Message Central VerifyNow V3 integration: token auth, send, validateOtp, encrypted verificationId, failures, expiry & resend', async () => {
+  const capturedLogs = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args) => capturedLogs.push(args.join(' '));
+  console.error = (...args) => capturedLogs.push(args.join(' '));
+
+  const db = createDatabase(':memory:');
+  const otpStore = new Map();
+  let mcSendCounter = 0;
+  let mcValidateBehavior = 'VALID'; // 'VALID' | 'WRONG' | 'EXPIRED'
+
+  const mcMockFetch = async (url, init = {}) => {
+    if (url.includes('/verification/v3/send')) {
+      assert.equal(init.method, 'POST');
+      assert.ok(init.headers.authToken);
+      const parsedUrl = new URL(url);
+      assert.equal(parsedUrl.searchParams.get('flowType'), 'SMS');
+      assert.equal(parsedUrl.searchParams.get('countryCode'), '91');
+      assert.equal(parsedUrl.searchParams.get('mobileNumber'), '9876543219');
+      assert.equal(parsedUrl.searchParams.get('otpLength'), '6');
+      mcSendCounter += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          responseCode: 200,
+          message: 'SUCCESS',
+          data: { verificationId: `mc-vid-secret-${mcSendCounter}`, mobileNumber: '9876543219' },
+        }),
+      };
+    }
+
+    if (url.includes('/verification/v3/validateOtp')) {
+      assert.equal(init.method, 'GET');
+      assert.ok(init.headers.authToken);
+      const parsedUrl = new URL(url);
+      const vid = parsedUrl.searchParams.get('verificationId');
+      assert.ok(vid.startsWith('mc-vid-secret-'));
+      if (mcValidateBehavior === 'WRONG') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            responseCode: 702,
+            message: 'WRONG_OTP_PROVIDED',
+            data: { verificationId: vid, responseCode: '702', verificationStatus: 'VERIFICATION_FAILED' },
+          }),
+        };
+      }
+      if (mcValidateBehavior === 'EXPIRED') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            responseCode: 705,
+            message: 'VERIFICATION_EXPIRED',
+            data: { verificationId: vid, responseCode: '705', verificationStatus: 'VERIFICATION_EXPIRED' },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          responseCode: 200,
+          message: 'SUCCESS',
+          data: { verificationId: vid, responseCode: '200', verificationStatus: 'VERIFICATION_COMPLETED' },
+        }),
+      };
+    }
+
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const app = createApp({
+    db,
+    onOtpDispatched: ({ channel, toEmail, code }) => {
+      const prev = otpStore.get(toEmail) || {};
+      if (channel === 'EMAIL') prev.emailOtp = code;
+      otpStore.set(toEmail, prev);
+    },
+    smsFetchImpl: mcMockFetch,
+  });
+
+  try {
+    // 1. Unit check: dynamic /auth/v1/authentication/token when MESSAGECENTRAL_AUTH_KEY is provided + validateOtp check
+    let generatedCalled = false;
+    const dynSend = await sendMobileOtpSms({
+      toMobile: '+919876543219',
+      toEmail: 'mc@college.edu',
+      fullName: 'MC Dynamic',
+      participantCode: 'MC-0',
+      otpCode: '000000',
+      provider: 'messagecentral',
+      messageCentralConfig: {
+        customerId: 'C-TEST-99',
+        authToken: '',
+        authKey: 'YmFzZTY0cGFzcw==',
+        email: 'ops@college.edu',
+        otpLength: 6,
+        baseUrl: 'https://cpaas.messagecentral.com',
+      },
+      fetchImpl: async (url, init) => {
+        if (url.includes('/auth/v1/authentication/token')) {
+          generatedCalled = true;
+          const u = new URL(url);
+          assert.equal(u.searchParams.get('customerId'), 'C-TEST-99');
+          assert.equal(u.searchParams.get('key'), 'YmFzZTY0cGFzcw==');
+          assert.equal(u.searchParams.get('scope'), 'NEW');
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 200, token: 'mc-fresh-generated-token' }),
+          };
+        }
+        assert.equal(init.headers.authToken, 'mc-fresh-generated-token');
+        return mcMockFetch(url, init);
+      },
+    });
+    assert.equal(generatedCalled, true);
+    assert.equal(dynSend.deliveredVia, 'messagecentral-verifynow');
+
+    const unitValidate = await verifyMobileOtpSms({
+      verificationId: dynSend.verificationId,
+      code: '445566',
+      messageCentralConfig: {
+        customerId: 'C-TEST-99',
+        authToken: 'mc-unit-token',
+      },
+      fetchImpl: mcMockFetch,
+    });
+    assert.equal(unitValidate.verified, true);
+
+    // 2. End-to-end registration with Message Central VerifyNow
+    const client = new CookieClient(app);
+    const email = 'mctest@college.edu';
+    const reg = await client.request('/api/auth/register', {
+      method: 'POST',
+      body: {
+        fullName: 'Message Central Student',
+        email,
+        mobileNumber: '9876543219',
+        collegeName: 'Cloud Institute',
+        department: 'IT',
+        academicYear: '3rd Year',
+        collegeRollNumber: '22MC001',
+        participantCode: 'MC-101',
+        password: 'StrongPassword!2026',
+      },
+    });
+    assert.equal(reg.status, 201);
+    assert.equal(JSON.stringify(reg.data).includes('mc-vid-secret'), false, 'Never expose verificationId to client');
+
+    // Stored mobile_otp_hash must be encrypted `mc:v1:...` (not plaintext verificationId)
+    const row1 = db.prepare('SELECT mobile_otp_hash FROM participants WHERE normalized_email = ?').get(email);
+    assert.ok(row1.mobile_otp_hash.startsWith('mc:v1:'));
+    assert.equal(row1.mobile_otp_hash.includes('mc-vid-secret'), false);
+
+    // Email OTP verification succeeds cleanly
+    const emailOtp = otpStore.get(email).emailOtp;
+    assert.equal(
+      (await client.request('/api/auth/verify-email', { method: 'POST', body: { email, code: emailOtp } })).status,
+      200
+    );
+
+    // 3. Invalid Mobile OTP (Message Central 702) -> 400 INVALID_MOBILE_OTP + increments attempts
+    mcValidateBehavior = 'WRONG';
+    const wrongMobile = await client.request('/api/auth/verify-mobile', {
+      method: 'POST',
+      body: { email, code: '000000' },
+    });
+    assert.equal(wrongMobile.status, 400);
+    assert.equal(wrongMobile.data.error, 'INVALID_MOBILE_OTP');
+    assert.equal(db.prepare('SELECT mobile_otp_attempts FROM participants WHERE normalized_email = ?').get(email).mobile_otp_attempts, 1);
+
+    // 4. Expired Mobile OTP (Message Central 705) -> 410 MOBILE_OTP_EXPIRED
+    mcValidateBehavior = 'EXPIRED';
+    const expiredMobile = await client.request('/api/auth/verify-mobile', {
+      method: 'POST',
+      body: { email, code: '123456' },
+    });
+    assert.equal(expiredMobile.status, 410);
+    assert.equal(expiredMobile.data.error, 'MOBILE_OTP_EXPIRED');
+
+    // 5. Resend Mobile OTP rotates encrypted verificationId after cooldown
+    db.prepare('UPDATE participants SET mobile_otp_last_sent_at = ? WHERE normalized_email = ?').run(
+      Date.now() - 120_000,
+      email
+    );
+    const resendRes = await client.request('/api/auth/resend-mobile-otp', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(resendRes.status, 200);
+    const row2 = db.prepare('SELECT mobile_otp_hash FROM participants WHERE normalized_email = ?').get(email);
+    assert.ok(row2.mobile_otp_hash.startsWith('mc:v1:'));
+    assert.notEqual(row2.mobile_otp_hash, row1.mobile_otp_hash);
+
+    // 6. Valid Mobile OTP (VERIFICATION_COMPLETED) -> verifies mobile & enables login
+    mcValidateBehavior = 'VALID';
+    const validMobile = await client.request('/api/auth/verify-mobile', {
+      method: 'POST',
+      body: { email, code: '654321' },
+    });
+    assert.equal(validMobile.status, 200);
+    assert.equal(validMobile.data.verified, true);
+    assert.equal(validMobile.data.fullyVerified, true);
+
+    const loginRes = await client.request('/api/auth/login', {
+      method: 'POST',
+      body: { email, password: 'StrongPassword!2026' },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.data.authenticated, true);
+
+    // 7. No Message Central tokens, verificationId, or OTP leaked in logs
+    const logs = capturedLogs.join('\n');
+    assert.equal(logs.includes('mc-vid-secret'), false);
+    assert.equal(logs.includes('mc-fresh-generated-token'), false);
+    assert.equal(logs.includes('YmFzZTY0cGFzcw=='), false);
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    app.examEventsHub?.closeAll();
+    db.close();
+  }
+});
+
+test('OTP security rules: expired Email/Mobile OTPs, resend cooldown, max resend limit, and max verification attempts', async () => {
+  const env = await setupEnv();
+  try {
+    const client = new CookieClient(env.app);
+    const email = 'otpsec@college.edu';
+
+    const reg = await client.request('/api/auth/register', {
+      method: 'POST',
+      body: {
+        fullName: 'OTP Security User',
+        email,
+        mobileNumber: '9876598765',
+        collegeName: 'Cloud Uni',
+        department: 'CSE',
+        academicYear: '3rd Year',
+        collegeRollNumber: '22OTP001',
+        participantCode: 'OTP-SEC-1',
+        password: 'StrongPassword!2026',
+      },
+    });
+    assert.equal(reg.status, 201);
+
+    // 1. Immediate resend hits cooldown (429 OTP_RESEND_COOLDOWN)
+    const cooldownEmail = await client.request('/api/auth/resend-verification', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(cooldownEmail.status, 429);
+    assert.equal(cooldownEmail.data.error, 'OTP_RESEND_COOLDOWN');
+
+    const cooldownMobile = await client.request('/api/auth/resend-mobile-otp', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(cooldownMobile.status, 429);
+    assert.equal(cooldownMobile.data.error, 'OTP_RESEND_COOLDOWN');
+
+    // 2. Resend after cooldown succeeds and increments resend counters
+    const pastSentAt = Date.now() - 120_000;
+    env.db
+      .prepare('UPDATE participants SET email_otp_last_sent_at = ?, mobile_otp_last_sent_at = ? WHERE normalized_email = ?')
+      .run(pastSentAt, pastSentAt, email);
+
+    const resendEmailOk = await client.request('/api/auth/resend-verification', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(resendEmailOk.status, 200);
+    assert.equal(resendEmailOk.data.sent, true);
+
+    const resendMobileOk = await client.request('/api/auth/resend-mobile-otp', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(resendMobileOk.status, 200);
+    assert.equal(resendMobileOk.data.sent, true);
+
+    // 3. Exceeding maxOtpResends (5) rejects with 429 OTP_RESEND_LIMIT_EXCEEDED
+    env.db
+      .prepare(
+        'UPDATE participants SET email_otp_resend_count = ?, email_otp_last_sent_at = ?, mobile_otp_resend_count = ?, mobile_otp_last_sent_at = ? WHERE normalized_email = ?'
+      )
+      .run(config.maxOtpResends, pastSentAt, config.maxOtpResends, pastSentAt, email);
+
+    const maxResendEmail = await client.request('/api/auth/resend-verification', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(maxResendEmail.status, 429);
+    assert.equal(maxResendEmail.data.error, 'OTP_RESEND_LIMIT_EXCEEDED');
+
+    const maxResendMobile = await client.request('/api/auth/resend-mobile-otp', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(maxResendMobile.status, 429);
+    assert.equal(maxResendMobile.data.error, 'OTP_RESEND_LIMIT_EXCEEDED');
+
+    // 4. Expired OTP returns 410 VERIFICATION_EXPIRED / 410 MOBILE_OTP_EXPIRED
+    const expiredTs = Date.now() - 10_000;
+    env.db
+      .prepare(
+        'UPDATE participants SET verification_expires_at = ?, mobile_otp_expires_at = ? WHERE normalized_email = ?'
+      )
+      .run(expiredTs, expiredTs, email);
+
+    const otps = env.otpStore.get(email);
+    const expiredEmail = await client.request('/api/auth/verify-email', {
+      method: 'POST',
+      body: { email, code: otps.emailOtp },
+    });
+    assert.equal(expiredEmail.status, 410);
+    assert.equal(expiredEmail.data.error, 'VERIFICATION_EXPIRED');
+
+    const expiredMobile = await client.request('/api/auth/verify-mobile', {
+      method: 'POST',
+      body: { email, code: otps.mobileOtp },
+    });
+    assert.equal(expiredMobile.status, 410);
+    assert.equal(expiredMobile.data.error, 'MOBILE_OTP_EXPIRED');
+
+    // 5. Restore valid expiry and verify max wrong OTP attempts returns 429 OTP_ATTEMPTS_EXCEEDED
+    const futureTs = Date.now() + 300_000;
+    env.db
+      .prepare(
+        'UPDATE participants SET verification_expires_at = ?, mobile_otp_expires_at = ?, email_otp_attempts = ?, mobile_otp_attempts = ? WHERE normalized_email = ?'
+      )
+      .run(futureTs, futureTs, config.maxOtpAttempts, config.maxOtpAttempts, email);
+
+    const lockedEmailOtp = await client.request('/api/auth/verify-email', {
+      method: 'POST',
+      body: { email, code: otps.emailOtp },
+    });
+    assert.equal(lockedEmailOtp.status, 429);
+    assert.equal(lockedEmailOtp.data.error, 'OTP_ATTEMPTS_EXCEEDED');
+
+    const lockedMobileOtp = await client.request('/api/auth/verify-mobile', {
+      method: 'POST',
+      body: { email, code: otps.mobileOtp },
+    });
+    assert.equal(lockedMobileOtp.status, 429);
+    assert.equal(lockedMobileOtp.data.error, 'OTP_ATTEMPTS_EXCEEDED');
+
+    // Reset attempt counters and confirm fresh verify succeeds & allows login
+    env.db
+      .prepare('UPDATE participants SET email_otp_attempts = 0, mobile_otp_attempts = 0 WHERE normalized_email = ?')
+      .run(email);
+    assert.equal(
+      (await client.request('/api/auth/verify-email', { method: 'POST', body: { email, code: otps.emailOtp } })).status,
+      200
+    );
+    assert.equal(
+      (await client.request('/api/auth/verify-mobile', { method: 'POST', body: { email, code: otps.mobileOtp } })).status,
+      200
+    );
+    assert.equal(
+      (await client.request('/api/auth/login', { method: 'POST', body: { email, password: 'StrongPassword!2026' } })).status,
+      200
+    );
+  } finally {
+    env.close();
   }
 });

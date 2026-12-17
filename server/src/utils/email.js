@@ -3,7 +3,7 @@ import { config } from '../config.js';
 import { AppError } from '../services/quizEngine.js';
 
 let defaultTransporter = null;
-if (config.smtp.host) {
+if (config.smtp.host && config.smtp.user && config.smtp.pass) {
   defaultTransporter = nodemailer.createTransport({
     host: config.smtp.host,
     port: config.smtp.port,
@@ -11,12 +11,10 @@ if (config.smtp.host) {
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
     socketTimeout: 15_000,
-    auth: config.smtp.user
-      ? {
-          user: config.smtp.user,
-          pass: config.smtp.pass,
-        }
-      : undefined,
+    auth: {
+      user: config.smtp.user,
+      pass: config.smtp.pass,
+    },
   });
 }
 
@@ -29,8 +27,8 @@ function parseFromHeader(rawFrom) {
 }
 
 /**
- * Send Email OTP via free-tier HTTPS API (Brevo / Resend) or SMTP transporter (or in-memory test observer).
- * Never simulates success when unconfigured and never logs or returns raw OTPs or verification tokens.
+ * Send Email OTP via Brevo SMTP (preferred compatible transport) or optional HTTP email APIs.
+ * Never simulates success when unconfigured and never logs or returns raw OTPs or secrets.
  */
 export async function sendVerificationEmail({
   toEmail,
@@ -78,9 +76,61 @@ export async function sendVerificationEmail({
       code: verificationCode,
       verificationUrl,
     });
+    if (!transporter && fetchImpl === fetch) {
+      return { deliveredVia: 'test-observer' };
+    }
   }
 
-  // 1. Optional HTTPS API delivery (Brevo free tier: 300/day, works over HTTPS 443 even if SMTP ports are restricted)
+  // 1. Prefer authenticated SMTP (e.g. Brevo SMTP relay: smtp-relay.brevo.com:587)
+  if (smtpConfig?.host && !transporter) {
+    if (!smtpConfig.user || !smtpConfig.pass) {
+      throw new AppError(
+        503,
+        'SMTP_CONFIG_INCOMPLETE',
+        'Email SMTP configuration is incomplete: SMTP_USER and SMTP_PASS are required when SMTP_HOST is configured.'
+      );
+    }
+  }
+
+  const activeTransporter =
+    transporter ||
+    (smtpConfig === config.smtp
+      ? defaultTransporter
+      : smtpConfig?.host && smtpConfig?.user && smtpConfig?.pass
+        ? nodemailer.createTransport({
+            host: smtpConfig.host,
+            port: smtpConfig.port,
+            secure: smtpConfig.secure,
+            connectionTimeout: 10_000,
+            greetingTimeout: 10_000,
+            socketTimeout: 15_000,
+            auth: {
+              user: smtpConfig.user,
+              pass: smtpConfig.pass,
+            },
+          })
+        : null);
+
+  if (activeTransporter) {
+    try {
+      await activeTransporter.sendMail({
+        from: smtpConfig?.from || config.smtp.from,
+        to: toEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+      });
+      return { deliveredVia: 'smtp' };
+    } catch {
+      throw new AppError(
+        502,
+        'EMAIL_DELIVERY_FAILED',
+        'Unable to deliver Email OTP via SMTP right now. Please verify your email address or try resending shortly.'
+      );
+    }
+  }
+
+  // 2. Optional Brevo Transactional HTTPS API
   if (emailApiConfig?.brevoApiKey) {
     const sender = parseFromHeader(smtpConfig?.from || config.smtp.from);
     let response;
@@ -117,7 +167,7 @@ export async function sendVerificationEmail({
     return { deliveredVia: 'brevo-api' };
   }
 
-  // 2. Optional HTTPS API delivery (Resend free tier: 100/day, works over HTTPS 443)
+  // 3. Optional Resend HTTPS API
   if (emailApiConfig?.resendApiKey) {
     let response;
     try {
@@ -153,47 +203,6 @@ export async function sendVerificationEmail({
     return { deliveredVia: 'resend-api' };
   }
 
-  // 3. Standard SMTP delivery (Brevo SMTP, Gmail App Password SMTP, Resend SMTP, etc.)
-  const activeTransporter =
-    transporter ||
-    (smtpConfig === config.smtp
-      ? defaultTransporter
-      : smtpConfig?.host
-        ? nodemailer.createTransport({
-            host: smtpConfig.host,
-            port: smtpConfig.port,
-            secure: smtpConfig.secure,
-            connectionTimeout: 10_000,
-            greetingTimeout: 10_000,
-            socketTimeout: 15_000,
-            auth: smtpConfig.user
-              ? {
-                  user: smtpConfig.user,
-                  pass: smtpConfig.pass,
-                }
-              : undefined,
-          })
-        : null);
-
-  if (activeTransporter) {
-    try {
-      await activeTransporter.sendMail({
-        from: smtpConfig?.from || config.smtp.from,
-        to: toEmail,
-        subject,
-        text: textBody,
-        html: htmlBody,
-      });
-      return { deliveredVia: 'smtp' };
-    } catch {
-      throw new AppError(
-        502,
-        'EMAIL_DELIVERY_FAILED',
-        'Unable to deliver Email OTP via SMTP right now. Please verify your email address or try resending shortly.'
-      );
-    }
-  }
-
   if (typeof onOtpDispatched === 'function') {
     return { deliveredVia: 'test-observer' };
   }
@@ -201,6 +210,6 @@ export async function sendVerificationEmail({
   throw new AppError(
     503,
     'SMTP_NOT_CONFIGURED',
-    'Email OTP delivery service is not configured (set BREVO_API_KEY, RESEND_API_KEY, or SMTP_HOST). Please contact the event organizer.'
+    'Email OTP delivery service (Brevo SMTP) is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.'
   );
 }

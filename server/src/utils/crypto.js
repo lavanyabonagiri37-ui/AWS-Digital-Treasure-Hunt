@@ -95,6 +95,60 @@ export function normalizeMobileNumber(mobile) {
 }
 
 /**
+ * Split a canonical mobile number (+919876543210) into countryCode ('91') and national mobileNumber ('9876543210').
+ */
+export function splitMobileCountryAndNumber(mobile) {
+  const norm = normalizeMobileNumber(mobile);
+  if (!norm) return null;
+  const digits = norm.replace(/^\+/, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return { countryCode: '91', mobileNumber: digits.slice(2) };
+  }
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return { countryCode: '1', mobileNumber: digits.slice(1) };
+  }
+  if (digits.length > 10) {
+    const splitAt = digits.length - 10;
+    return { countryCode: digits.slice(0, splitAt), mobileNumber: digits.slice(splitAt) };
+  }
+  return { countryCode: '91', mobileNumber: digits };
+}
+
+/**
+ * Encrypt an opaque provider verificationId at rest using AES-256-GCM keyed from SESSION_SECRET.
+ */
+export function encryptSecret(plaintext, secret) {
+  const key = crypto.createHash('sha256').update(String(secret || '')).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `mc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+/**
+ * Decrypt an encrypted `mc:v1:` secret stored at rest; returns null if malformed or tampered.
+ */
+export function decryptSecret(payload, secret) {
+  if (!payload || typeof payload !== 'string' || !payload.startsWith('mc:v1:')) {
+    return null;
+  }
+  const parts = payload.split(':');
+  if (parts.length !== 5) return null;
+  try {
+    const key = crypto.createHash('sha256').update(String(secret || '')).digest();
+    const iv = Buffer.from(parts[2], 'hex');
+    const tag = Buffer.from(parts[3], 'hex');
+    const ciphertext = Buffer.from(parts[4], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Mask a mobile number for safe display in UI and logs.
  */
 export function maskMobileNumber(mobile) {

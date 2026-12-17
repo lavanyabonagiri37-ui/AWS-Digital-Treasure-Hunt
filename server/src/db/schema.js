@@ -51,9 +51,13 @@ export function initializeSchema(db) {
       verification_code_hash TEXT,
       verification_expires_at INTEGER,
       email_otp_attempts INTEGER NOT NULL DEFAULT 0,
+      email_otp_resend_count INTEGER NOT NULL DEFAULT 0,
+      email_otp_last_sent_at INTEGER,
       mobile_otp_hash TEXT,
       mobile_otp_expires_at INTEGER,
       mobile_otp_attempts INTEGER NOT NULL DEFAULT 0,
+      mobile_otp_resend_count INTEGER NOT NULL DEFAULT 0,
+      mobile_otp_last_sent_at INTEGER,
       verified_at INTEGER,
       mobile_verified_at INTEGER,
       created_at INTEGER NOT NULL,
@@ -439,6 +443,12 @@ export function initializeSchema(db) {
   if (!participantCols.includes('email_otp_attempts')) {
     db.exec('ALTER TABLE participants ADD COLUMN email_otp_attempts INTEGER NOT NULL DEFAULT 0');
   }
+  if (!participantCols.includes('email_otp_resend_count')) {
+    db.exec('ALTER TABLE participants ADD COLUMN email_otp_resend_count INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!participantCols.includes('email_otp_last_sent_at')) {
+    db.exec('ALTER TABLE participants ADD COLUMN email_otp_last_sent_at INTEGER');
+  }
   if (!participantCols.includes('mobile_otp_hash')) {
     db.exec('ALTER TABLE participants ADD COLUMN mobile_otp_hash TEXT');
   }
@@ -447,6 +457,12 @@ export function initializeSchema(db) {
   }
   if (!participantCols.includes('mobile_otp_attempts')) {
     db.exec('ALTER TABLE participants ADD COLUMN mobile_otp_attempts INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!participantCols.includes('mobile_otp_resend_count')) {
+    db.exec('ALTER TABLE participants ADD COLUMN mobile_otp_resend_count INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!participantCols.includes('mobile_otp_last_sent_at')) {
+    db.exec('ALTER TABLE participants ADD COLUMN mobile_otp_last_sent_at INTEGER');
   }
   if (!participantCols.includes('mobile_verified_at')) {
     db.exec('ALTER TABLE participants ADD COLUMN mobile_verified_at INTEGER');

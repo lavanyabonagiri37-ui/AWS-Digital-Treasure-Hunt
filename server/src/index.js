@@ -1,6 +1,17 @@
-import { config } from './config.js';
+import { config, validateStartupConfiguration } from './config.js';
 import { createDatabase } from './db/database.js';
 import { createApp } from './app.js';
+
+const startupCheck = validateStartupConfiguration(config);
+if (!startupCheck.ok) {
+  for (const msg of startupCheck.errors) {
+    console.error(`[STARTUP_CONFIG_ERROR] ${msg}`);
+  }
+  process.exit(1);
+}
+for (const warn of startupCheck.warnings) {
+  console.warn(`[STARTUP_CONFIG_WARN] ${warn}`);
+}
 
 const db = createDatabase();
 const app = createApp({ db });
@@ -11,9 +22,11 @@ const server = app.listen(config.port, () => {
   console.log(`AWS Digital Treasure Hunt API listening on port ${config.port} (${config.nodeEnv})`);
   console.log(
     db.dialect === 'postgres'
-      ? 'Persistent database: PostgreSQL (DATABASE_URL)'
-      : `Persistent SQLite database: ${config.dbPath}`
+      ? 'Persistent database: Supabase PostgreSQL (DATABASE_URL)'
+      : `Local SQLite database: ${config.dbPath}`
   );
+  console.log(`[STARTUP] Email OTP Provider: ${startupCheck.emailProvider}`);
+  console.log(`[STARTUP] Mobile SMS OTP Provider: ${startupCheck.smsProvider}`);
 });
 
 function shutdown() {

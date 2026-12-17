@@ -12,6 +12,8 @@ import {
   setAuthCookie,
 } from '../middleware/auth.js';
 import {
+  decryptSecret,
+  encryptSecret,
   generateToken,
   generateVerificationCode,
   hashPassword,
@@ -26,7 +28,7 @@ import {
 } from '../utils/crypto.js';
 import { sendVerificationEmail } from '../utils/email.js';
 import { createRateLimiter } from '../utils/rateLimit.js';
-import { sendMobileOtpSms } from '../utils/sms.js';
+import { sendMobileOtpSms, verifyMobileOtpSms } from '../utils/sms.js';
 import { getQuizSettings, serializePublicSettings } from '../services/quizEngine.js';
 
 const registerSchema = z.object({
@@ -69,7 +71,7 @@ const verifyMobileSchema = z
   .object({
     email: z.string().trim().email().optional(),
     mobileNumber: z.string().trim().min(10).max(24).optional(),
-    code: z.string().trim().regex(/^\d{6}$/, 'Mobile OTP must be 6 digits'),
+    code: z.string().trim().regex(/^\d{4,8}$/, 'Mobile OTP must be 4 to 8 digits'),
   })
   .refine((val) => Boolean(val.email || val.mobileNumber), {
     message: 'Registered email or mobile number is required.',
@@ -155,7 +157,7 @@ function mapUniqueConstraintError(err) {
   return 'DUPLICATE_EMAIL';
 }
 
-export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
+export function createAuthRouter(db, { onOtpDispatched = null, smsFetchImpl = fetch } = {}) {
   const router = express.Router();
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'auth' });
 
@@ -281,10 +283,12 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
               college_roll_number, normalized_roll_number,
               participant_code, password_hash,
               email_verified, mobile_verified,
-              verification_token_hash, verification_code_hash, verification_expires_at, email_otp_attempts,
-              mobile_otp_hash, mobile_otp_expires_at, mobile_otp_attempts,
+              verification_token_hash, verification_code_hash, verification_expires_at,
+              email_otp_attempts, email_otp_resend_count, email_otp_last_sent_at,
+              mobile_otp_hash, mobile_otp_expires_at,
+              mobile_otp_attempts, mobile_otp_resend_count, mobile_otp_last_sent_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, ?, 0, ?, ?) RETURNING id`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?) RETURNING id`,
             parsed.fullName,
             parsed.email.trim(),
             normalizedEmail,
@@ -301,8 +305,10 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
             sha256(rawToken),
             sha256(emailOtp),
             otpExpiresAt,
+            now,
             sha256(mobileOtp),
             otpExpiresAt,
+            now,
             now,
             now
           );
@@ -355,6 +361,7 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
           participantCode,
           otpCode: mobileOtp,
           onOtpDispatched,
+          fetchImpl: smsFetchImpl,
         }),
       ]);
 
@@ -367,6 +374,15 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
         const failureErr =
           emailResult.status === 'rejected' ? emailResult.reason : mobileResult.reason;
         throw failureErr;
+      }
+
+      if (mobileResult.value?.verificationId) {
+        await db.run(
+          'UPDATE participants SET mobile_otp_hash = ?, updated_at = ? WHERE id = ?',
+          encryptSecret(mobileResult.value.verificationId, config.sessionSecret),
+          Date.now(),
+          txOutcome.participantId
+        );
       }
 
       return res.status(201).json({
@@ -557,7 +573,44 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
         });
       }
 
-      if (participant.mobile_otp_hash !== sha256(payload.code)) {
+      if (!participant.mobile_otp_hash) {
+        return res.status(400).json({
+          error: 'INVALID_MOBILE_OTP',
+          message: 'No active Mobile OTP session found. Please request a new Mobile OTP.',
+        });
+      }
+
+      if (participant.mobile_otp_hash.startsWith('mc:v1:')) {
+        const verificationId = decryptSecret(participant.mobile_otp_hash, config.sessionSecret);
+        if (!verificationId) {
+          return res.status(400).json({
+            error: 'INVALID_MOBILE_OTP',
+            message: 'Invalid verification session. Please request a new Mobile OTP.',
+          });
+        }
+        const validation = await verifyMobileOtpSms({
+          verificationId,
+          code: payload.code,
+          fetchImpl: smsFetchImpl,
+        });
+        if (!validation.verified) {
+          if (validation.reason === 'EXPIRED_OTP') {
+            return res.status(410).json({
+              error: 'MOBILE_OTP_EXPIRED',
+              message: 'Mobile OTP has expired. Please request a new Mobile OTP.',
+            });
+          }
+          await db.run(
+            'UPDATE participants SET mobile_otp_attempts = mobile_otp_attempts + 1, updated_at = ? WHERE id = ?',
+            now,
+            participant.id
+          );
+          return res.status(400).json({
+            error: 'INVALID_MOBILE_OTP',
+            message: 'Invalid Mobile OTP. Please check the verification code and try again.',
+          });
+        }
+      } else if (participant.mobile_otp_hash !== sha256(payload.code)) {
         await db.run(
           'UPDATE participants SET mobile_otp_attempts = mobile_otp_attempts + 1, updated_at = ? WHERE id = ?',
           now,
@@ -645,24 +698,31 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       }
 
       const now = Date.now();
+      const resendCount = participant.email_otp_resend_count || 0;
+      if (resendCount >= config.maxOtpResends) {
+        return res.status(429).json({
+          error: 'OTP_RESEND_LIMIT_EXCEEDED',
+          message: 'Maximum Email OTP resend limit reached. Please contact the organizer or verify with your latest code.',
+        });
+      }
+
+      if (
+        participant.email_otp_last_sent_at &&
+        now - participant.email_otp_last_sent_at < config.otpResendCooldownMs
+      ) {
+        const waitSec = Math.ceil(
+          (config.otpResendCooldownMs - (now - participant.email_otp_last_sent_at)) / 1000
+        );
+        return res.status(429).json({
+          error: 'OTP_RESEND_COOLDOWN',
+          message: `Please wait ${waitSec}s before requesting a new Email OTP.`,
+          retryAfterSeconds: waitSec,
+        });
+      }
+
       const rawToken = generateToken(24);
       const emailOtp = generateVerificationCode();
       const expiresAt = now + config.verificationTtlMs;
-
-      await db.run(
-        `UPDATE participants
-         SET verification_token_hash = ?,
-             verification_code_hash = ?,
-             verification_expires_at = ?,
-             email_otp_attempts = 0,
-             updated_at = ?
-         WHERE id = ?`,
-        sha256(rawToken),
-        sha256(emailOtp),
-        expiresAt,
-        now,
-        participant.id
-      );
 
       const origin = req.headers.origin || config.appOrigin;
       const verificationUrl = `${origin}/verify-email?token=${encodeURIComponent(rawToken)}`;
@@ -674,6 +734,25 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
         verificationCode: emailOtp,
         onOtpDispatched,
       });
+
+      await db.run(
+        `UPDATE participants
+         SET verification_token_hash = ?,
+             verification_code_hash = ?,
+             verification_expires_at = ?,
+             email_otp_attempts = 0,
+             email_otp_resend_count = ?,
+             email_otp_last_sent_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        sha256(rawToken),
+        sha256(emailOtp),
+        expiresAt,
+        resendCount + 1,
+        now,
+        now,
+        participant.id
+      );
 
       return res.json({
         sent: true,
@@ -718,30 +797,61 @@ export function createAuthRouter(db, { onOtpDispatched = null } = {}) {
       }
 
       const now = Date.now();
+      const resendCount = participant.mobile_otp_resend_count || 0;
+      if (resendCount >= config.maxOtpResends) {
+        return res.status(429).json({
+          error: 'OTP_RESEND_LIMIT_EXCEEDED',
+          message: 'Maximum Mobile OTP resend limit reached. Please contact the organizer or verify with your latest code.',
+        });
+      }
+
+      if (
+        participant.mobile_otp_last_sent_at &&
+        now - participant.mobile_otp_last_sent_at < config.otpResendCooldownMs
+      ) {
+        const waitSec = Math.ceil(
+          (config.otpResendCooldownMs - (now - participant.mobile_otp_last_sent_at)) / 1000
+        );
+        return res.status(429).json({
+          error: 'OTP_RESEND_COOLDOWN',
+          message: `Please wait ${waitSec}s before requesting a new Mobile OTP.`,
+          retryAfterSeconds: waitSec,
+        });
+      }
+
       const mobileOtp = generateVerificationCode();
       const expiresAt = now + config.verificationTtlMs;
 
-      await db.run(
-        `UPDATE participants
-         SET mobile_otp_hash = ?,
-             mobile_otp_expires_at = ?,
-             mobile_otp_attempts = 0,
-             updated_at = ?
-         WHERE id = ?`,
-        sha256(mobileOtp),
-        expiresAt,
-        now,
-        participant.id
-      );
-
-      await sendMobileOtpSms({
+      const smsOutcome = await sendMobileOtpSms({
         toMobile: participant.normalized_mobile,
         toEmail: participant.normalized_email,
         fullName: participant.full_name,
         participantCode: participant.participant_code,
         otpCode: mobileOtp,
         onOtpDispatched,
+        fetchImpl: smsFetchImpl,
       });
+
+      const storedMobileOtpToken = smsOutcome?.verificationId
+        ? encryptSecret(smsOutcome.verificationId, config.sessionSecret)
+        : sha256(mobileOtp);
+
+      await db.run(
+        `UPDATE participants
+         SET mobile_otp_hash = ?,
+             mobile_otp_expires_at = ?,
+             mobile_otp_attempts = 0,
+             mobile_otp_resend_count = ?,
+             mobile_otp_last_sent_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        storedMobileOtpToken,
+        expiresAt,
+        resendCount + 1,
+        now,
+        now,
+        participant.id
+      );
 
       return res.json({
         sent: true,

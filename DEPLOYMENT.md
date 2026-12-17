@@ -63,37 +63,45 @@ If you already have participants, questions, attempts, or audit logs in `data/tr
 
 ---
 
-## 5. Free Email OTP Provider Configuration
+## 5. Email OTP Provider Configuration (Gmail SMTP / Brevo SMTP)
 
-To avoid outbound SMTP port throttling on free PaaS containers, **Brevo HTTP API** (300 emails/day free) or **Resend HTTP API** (100 emails/day free) over HTTPS port `443` is recommended:
+The application uses `nodemailer` SMTP with strict timeouts (`10s` connect/greeting, `15s` socket) and never leaks OTPs in logs or API responses:
 
-### Option 1: Brevo (Recommended Free Tier — 300 Emails/Day)
-1. Create a free account at [https://www.brevo.com](https://www.brevo.com).
-2. Verify a sender email under **Senders & Domains**.
-3. Create an API Key under **SMTP & API -> API Keys**.
-4. Set:
-   - `BREVO_API_KEY=<your-brevo-api-key>`
-   - `SMTP_FROM="AWS Digital Treasure Hunt <verified-sender@yourdomain.com>"`
+### Option A: Gmail SMTP (Configured & Verified)
+1. Enable **2-Step Verification** on your Google Account and create a **16-character App Password**.
+2. Set in `.env` / Render:
+   - `SMTP_HOST=smtp.gmail.com`
+   - `SMTP_PORT=465`
+   - `SMTP_SECURE=true`
+   - `SMTP_USER=<your-gmail-address>`
+   - `SMTP_PASS=<16-char-app-password-no-spaces>`
+   - `SMTP_FROM="AWS Digital Treasure Hunt <your-gmail-address>"`
 
-### Option 2: Resend (100 Emails/Day Free)
-1. Create a free account at [https://resend.com](https://resend.com) and create an API key.
-2. Set `RESEND_API_KEY=<your-resend-api-key>` and `SMTP_FROM` to your verified sender/domain.
+### Option B: Brevo SMTP (Free Tier — 300 Emails/Day)
+1. Create a free account at [https://www.brevo.com](https://www.brevo.com), verify your sender email, and open **SMTP & API -> SMTP**.
+2. Set `SMTP_HOST=smtp-relay.brevo.com`, `SMTP_PORT=587`, `SMTP_SECURE=false`, plus `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM`.
 
-### Option 3: Standard SMTP (Gmail App Password / Brevo SMTP)
-Set `SMTP_HOST`, `SMTP_PORT` (`587` or `465`), `SMTP_SECURE` (`false` for `587`, `true` for `465`), `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM`.
-
-> When no email provider is configured, registration and resend endpoints return `503 SMTP_NOT_CONFIGURED` instead of pretending an OTP was sent.
+> **Notes**: Do not configure conflicting email providers at the same time. If `SMTP_HOST` is set without `SMTP_USER`/`SMTP_PASS`, the backend rejects sending with `503 SMTP_CONFIG_INCOMPLETE`.
 
 ---
 
-## 6. SMS OTP Configuration and Cost / Free-Tier Limitations
+## 6. Mobile SMS OTP Configuration (Message Central VerifyNow V3 / Twilio / Webhook)
 
-Unlike transactional email, **no major global or Indian telecom SMS gateway provides an unrestricted, zero-payment production SMS tier**:
+### Option A: Message Central VerifyNow V3 (Recommended for India)
+The backend integrates Message Central's official VerifyNow V3 API (`https://cpaas.messagecentral.com`):
+- **Send**: `POST /verification/v3/send` (header: `authToken`, query: `countryCode`, `flowType=SMS`, `mobileNumber`, `otpLength`)
+- **Validate**: `GET /verification/v3/validateOtp` (header: `authToken`, query: `verificationId`, `code`)
+- The returned `verificationId` is encrypted at rest using AES-256-GCM (`mc:v1:...` keyed from `SESSION_SECRET`) inside `participants.mobile_otp_hash`.
 
-- **Twilio Trial**: Only sends to pre-verified personal phone numbers in your Twilio console (unsuitable for arbitrary student registrations) and prepends trial text until upgraded with a payment method.
-- **India DLT Regulations (MSG91 / Fast2SMS / AWS SNS)**: Sending OTP SMS to Indian mobile numbers requires DLT Entity & Template registration and per-SMS credits.
-- **Webhook Integration (`SMS_WEBHOOK_URL`)**: The backend dispatches `{ "to": "+91...", "message": "..." }` via HTTP `POST` with `Authorization: Bearer <SMS_API_KEY>` and checks HTTP status (`10s` timeout).
-- **Important**: If `SMS_WEBHOOK_URL` is left empty, registration intentionally fails cleanly with `503 SMS_NOT_CONFIGURED` and rolls back the unverified row so nobody is falsely marked as verified or stranded. To enable Mobile OTP verification for students, attach a funded SMS gateway/webhook relay (or Twilio trial for pre-verified testers).
+**Credential Distinction (Important)**:
+- **`MESSAGECENTRAL_CUSTOMER_ID`**: Your Customer ID (`C-...`) from the Message Central dashboard.
+- **`MESSAGECENTRAL_AUTH_TOKEN`**: The Auth Token generated from your Message Central console (valid ~24 hours; used directly in the `authToken` header).
+- **`MESSAGECENTRAL_AUTH_KEY`** *(Optional)*: Your Message Central login password encoded in **Base64** (NOT interchangeable with `MESSAGECENTRAL_AUTH_TOKEN`). Only when `MESSAGECENTRAL_AUTH_KEY` is provided (and `MESSAGECENTRAL_AUTH_TOKEN` is omitted or returns `401`), the server calls `GET /auth/v1/authentication/token` to mint/refresh a fresh `authToken` automatically.
+
+### Option B / C: Twilio Programmable SMS or Custom JSON Webhook
+- **Twilio**: Set `SMS_PROVIDER=twilio`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` (Free Trial sends only to pre-verified Caller IDs).
+- **Custom Webhook**: Set `SMS_PROVIDER=webhook`, `SMS_WEBHOOK_URL`, and `SMS_API_KEY`.
+- If SMS credentials are missing, registrations fail cleanly with `503 SMS_NOT_CONFIGURED` and roll back the unverified participant row rather than simulating SMS verification.
 
 ---
 
@@ -147,8 +155,8 @@ Before pushing:
 | `ADMIN_EMAIL` | Organizer email address |
 | `ADMIN_FULL_NAME` | Organizer display name |
 | `ADMIN_PASSWORD` | Strong unique password (not `ChangeMe!AwsHunt2026`) |
-| `BREVO_API_KEY` or `RESEND_API_KEY` or `SMTP_*` | Valid free-tier email OTP credentials + `SMTP_FROM` |
-| `SMS_WEBHOOK_URL` & `SMS_API_KEY` | Live SMS gateway endpoint & bearer token for Mobile OTP |
+| `SMTP` (`SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`) | Gmail SMTP (`smtp.gmail.com`, port `465`, `true`, 16-char App Password) or Brevo SMTP (`smtp-relay.brevo.com`, `587`, `false`) |
+| `SMS_PROVIDER` & `MESSAGECENTRAL_*` | Set `SMS_PROVIDER=messagecentral`, `MESSAGECENTRAL_CUSTOMER_ID`, and `MESSAGECENTRAL_AUTH_TOKEN` (plus optional `MESSAGECENTRAL_AUTH_KEY` for dynamic refresh) |
 
 ---
 
