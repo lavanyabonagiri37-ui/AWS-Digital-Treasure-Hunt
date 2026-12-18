@@ -1,9 +1,22 @@
 import { config, resolveConfiguredSmsProvider } from '../config.js';
+import { cleanEnvValue } from '../db/pgConnection.js';
 import { AppError } from '../services/quizEngine.js';
 import { splitMobileCountryAndNumber } from './crypto.js';
 
 const tokenCache = new Map(); // cacheKey -> { token, expiresAt }
 const MC_TOKEN_TTL_MS = 23 * 60 * 60 * 1000;
+
+function maskPhoneForLog(countryCode, mobileNumber) {
+  const num = String(mobileNumber || '');
+  const tail = num.length >= 2 ? num.slice(-2) : '**';
+  const stars = '*'.repeat(Math.max(4, num.length - 2));
+  return `+${countryCode || '?'}${stars}${tail}`;
+}
+
+function sanitizeProviderMessage(raw) {
+  if (!raw) return null;
+  return String(raw).replace(/\d{4,}/g, '[REDACTED]').slice(0, 120);
+}
 
 async function safeParseJson(response) {
   try {
@@ -69,6 +82,11 @@ async function resolveMessageCentralToken({
     params.set('email', email);
   }
 
+  console.log(
+    '[SMS_MC_TOKEN_START]',
+    JSON.stringify({ provider: 'messagecentral', hasCustomerId: true, hasEmail: Boolean(email) })
+  );
+
   let response;
   try {
     response = await fetchImpl(`${baseUrl}/auth/v1/authentication/token?${params.toString()}`, {
@@ -77,7 +95,15 @@ async function resolveMessageCentralToken({
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    console.error(
+      '[SMS_MC_TOKEN_ERROR]',
+      JSON.stringify({
+        code: isTimeout ? 'SMS_DELIVERY_TIMEOUT' : 'SMS_AUTH_FAILED',
+        reason: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      })
+    );
+    if (isTimeout) {
       throw new AppError(
         504,
         'SMS_DELIVERY_TIMEOUT',
@@ -94,12 +120,26 @@ async function resolveMessageCentralToken({
   const payload = await safeParseJson(response);
   const generatedToken = payload?.token || payload?.data?.token || payload?.authToken;
   if (!response?.ok || !generatedToken) {
+    console.error(
+      '[SMS_MC_TOKEN_ERROR]',
+      JSON.stringify({
+        code: 'SMS_AUTH_FAILED',
+        httpStatus: response?.status || 502,
+        hasToken: Boolean(generatedToken),
+        message: sanitizeProviderMessage(payload?.message),
+      })
+    );
     throw new AppError(
       502,
       'SMS_AUTH_FAILED',
       `Message Central authentication failed (HTTP ${response?.status || 502}). Check MESSAGECENTRAL_CUSTOMER_ID and MESSAGECENTRAL_AUTH_KEY.`
     );
   }
+
+  console.log(
+    '[SMS_MC_TOKEN_RESPONSE]',
+    JSON.stringify({ httpStatus: response.status || 200, generated: true })
+  );
 
   tokenCache.set(cacheKey, {
     token: String(generatedToken),
@@ -116,9 +156,11 @@ async function sendViaMessageCentral({
 }) {
   const split = splitMobileCountryAndNumber(toMobile);
   if (!split) {
+    console.error('[SMS_SEND_ERROR]', JSON.stringify({ provider: 'messagecentral', errorCode: 'INVALID_MOBILE_NUMBER' }));
     throw new AppError(400, 'INVALID_MOBILE_NUMBER', 'Valid mobile number with country code is required.');
   }
 
+  const maskedMobile = maskPhoneForLog(split.countryCode, split.mobileNumber);
   const otpLength = Math.min(8, Math.max(4, Number(mcConfig.otpLength || 6)));
   const params = new URLSearchParams({
     countryCode: split.countryCode,
@@ -133,12 +175,25 @@ async function sendViaMessageCentral({
 
   while (attempt < 2) {
     attempt += 1;
-    const { token } = await resolveMessageCentralToken({
+    const { token, source: tokenSource } = await resolveMessageCentralToken({
       mcConfig,
       fetchImpl,
       timeoutMs,
       forceRefresh,
     });
+
+    console.log(
+      '[SMS_SEND_START]',
+      JSON.stringify({
+        provider: 'messagecentral',
+        attempt,
+        countryCode: split.countryCode,
+        maskedMobile,
+        otpLength,
+        tokenSource,
+        hasCustomerId: Boolean(mcConfig.customerId),
+      })
+    );
 
     let response;
     try {
@@ -151,7 +206,18 @@ async function sendViaMessageCentral({
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      const errorCode = isTimeout ? 'SMS_DELIVERY_TIMEOUT' : 'SMS_DELIVERY_FAILED';
+      console.error(
+        '[SMS_SEND_ERROR]',
+        JSON.stringify({
+          provider: 'messagecentral',
+          errorCode,
+          reason: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+          maskedMobile,
+        })
+      );
+      if (isTimeout) {
         throw new AppError(
           504,
           'SMS_DELIVERY_TIMEOUT',
@@ -165,11 +231,44 @@ async function sendViaMessageCentral({
       );
     }
 
-    if (response.status === 401 || response.status === 403) {
+    const payload = await safeParseJson(response);
+    const bodyCode = Number(payload?.responseCode ?? payload?.data?.responseCode ?? (response.ok ? 200 : response.status));
+    const verificationId = payload?.data?.verificationId;
+    const providerMsg = sanitizeProviderMessage(payload?.message || payload?.data?.errorMessage);
+    const isAuthRejected =
+      response.status === 401 ||
+      response.status === 403 ||
+      bodyCode === 401 ||
+      bodyCode === 403 ||
+      /invalid_token|expired_token|unauthorized/i.test(String(providerMsg || ''));
+
+    console.log(
+      '[SMS_SEND_RESPONSE]',
+      JSON.stringify({
+        provider: 'messagecentral',
+        httpStatus: response.status,
+        bodyCode,
+        hasVerificationId: Boolean(verificationId),
+        providerMessage: providerMsg,
+        maskedMobile,
+      })
+    );
+
+    if (isAuthRejected) {
       if (attempt === 1 && mcConfig.authKey) {
         forceRefresh = true;
         continue;
       }
+      console.error(
+        '[SMS_SEND_ERROR]',
+        JSON.stringify({
+          provider: 'messagecentral',
+          errorCode: 'SMS_AUTH_FAILED',
+          httpStatus: response.status,
+          bodyCode,
+          providerMessage: providerMsg,
+        })
+      );
       throw new AppError(
         502,
         'SMS_AUTH_FAILED',
@@ -177,11 +276,55 @@ async function sendViaMessageCentral({
       );
     }
 
-    const payload = await safeParseJson(response);
-    const bodyCode = Number(payload?.responseCode ?? payload?.data?.responseCode ?? (response.ok ? 200 : response.status));
-    const verificationId = payload?.data?.verificationId;
+    if (bodyCode === 506) {
+      console.error(
+        '[SMS_SEND_ERROR]',
+        JSON.stringify({
+          provider: 'messagecentral',
+          errorCode: 'SMS_REQUEST_ALREADY_EXISTS',
+          httpStatus: response.status,
+          bodyCode,
+          maskedMobile,
+        })
+      );
+      throw new AppError(
+        429,
+        'SMS_REQUEST_ALREADY_EXISTS',
+        'A Mobile OTP request is already active for this number. Please wait 60 seconds or use the existing OTP.'
+      );
+    }
 
-    if (!response.ok || (bodyCode !== 200 && bodyCode !== 800) || !verificationId) {
+    if (bodyCode === 800) {
+      console.error(
+        '[SMS_SEND_ERROR]',
+        JSON.stringify({
+          provider: 'messagecentral',
+          errorCode: 'SMS_RATE_LIMIT_REACHED',
+          httpStatus: response.status,
+          bodyCode,
+          maskedMobile,
+        })
+      );
+      throw new AppError(
+        429,
+        'SMS_RATE_LIMIT_REACHED',
+        'Daily SMS OTP limit reached for this mobile number via Message Central. Please retry later or contact the organizer.'
+      );
+    }
+
+    if (!response.ok || bodyCode !== 200 || !verificationId) {
+      console.error(
+        '[SMS_SEND_ERROR]',
+        JSON.stringify({
+          provider: 'messagecentral',
+          errorCode: 'SMS_DELIVERY_FAILED',
+          httpStatus: response.status,
+          bodyCode,
+          hasVerificationId: Boolean(verificationId),
+          providerMessage: providerMsg,
+          maskedMobile,
+        })
+      );
       throw new AppError(
         502,
         'SMS_DELIVERY_FAILED',
@@ -214,12 +357,12 @@ export async function verifyMobileOtpSms({
   }
 
   const mcConfig = {
-    customerId: messageCentralConfig?.customerId || '',
-    authToken: messageCentralConfig?.authToken || '',
-    authKey: messageCentralConfig?.authKey || '',
-    email: messageCentralConfig?.email || '',
+    customerId: cleanEnvValue(messageCentralConfig?.customerId),
+    authToken: cleanEnvValue(messageCentralConfig?.authToken),
+    authKey: cleanEnvValue(messageCentralConfig?.authKey),
+    email: cleanEnvValue(messageCentralConfig?.email),
     otpLength: messageCentralConfig?.otpLength || 6,
-    baseUrl: (messageCentralConfig?.baseUrl || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
+    baseUrl: (cleanEnvValue(messageCentralConfig?.baseUrl) || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
   };
 
   const params = new URLSearchParams({
@@ -233,12 +376,17 @@ export async function verifyMobileOtpSms({
 
   while (attempt < 2) {
     attempt += 1;
-    const { token } = await resolveMessageCentralToken({
+    const { token, source: tokenSource } = await resolveMessageCentralToken({
       mcConfig,
       fetchImpl,
       timeoutMs,
       forceRefresh,
     });
+
+    console.log(
+      '[SMS_VALIDATE_START]',
+      JSON.stringify({ provider: 'messagecentral', attempt, tokenSource })
+    );
 
     let response;
     try {
@@ -251,7 +399,16 @@ export async function verifyMobileOtpSms({
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      console.error(
+        '[SMS_VALIDATE_ERROR]',
+        JSON.stringify({
+          provider: 'messagecentral',
+          errorCode: isTimeout ? 'SMS_DELIVERY_TIMEOUT' : 'SMS_VERIFICATION_FAILED',
+          reason: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+        })
+      );
+      if (isTimeout) {
         throw new AppError(
           504,
           'SMS_DELIVERY_TIMEOUT',
@@ -265,23 +422,38 @@ export async function verifyMobileOtpSms({
       );
     }
 
-    if (response.status === 401 || response.status === 403) {
+    const payload = await safeParseJson(response);
+    const topCode = Number(payload?.responseCode || 0);
+    const innerCode = Number(payload?.data?.responseCode || 0);
+    const statusText = String(payload?.data?.verificationStatus || '').toUpperCase();
+    const msgText = String(payload?.message || payload?.data?.errorMessage || '').toUpperCase();
+
+    console.log(
+      '[SMS_VALIDATE_RESPONSE]',
+      JSON.stringify({
+        provider: 'messagecentral',
+        httpStatus: response.status,
+        topCode,
+        innerCode,
+        verificationStatus: statusText || null,
+      })
+    );
+
+    if (response.status === 401 || response.status === 403 || topCode === 401 || topCode === 403) {
       if (attempt === 1 && mcConfig.authKey) {
         forceRefresh = true;
         continue;
       }
+      console.error(
+        '[SMS_VALIDATE_ERROR]',
+        JSON.stringify({ provider: 'messagecentral', errorCode: 'SMS_AUTH_FAILED', httpStatus: response.status })
+      );
       throw new AppError(
         502,
         'SMS_AUTH_FAILED',
         `Message Central VerifyNow rejected authentication credentials during OTP validation (HTTP ${response.status}).`
       );
     }
-
-    const payload = await safeParseJson(response);
-    const topCode = Number(payload?.responseCode || 0);
-    const innerCode = Number(payload?.data?.responseCode || 0);
-    const statusText = String(payload?.data?.verificationStatus || '').toUpperCase();
-    const msgText = String(payload?.message || payload?.data?.errorMessage || '').toUpperCase();
 
     if (response.ok && (topCode === 200 || innerCode === 200) && statusText === 'VERIFICATION_COMPLETED') {
       return { verified: true };
@@ -363,12 +535,12 @@ export async function sendMobileOtpSms({
   // 1. Message Central VerifyNow V3
   if (resolvedProvider === 'messagecentral') {
     const mc = {
-      customerId: messageCentralConfig?.customerId || '',
-      authToken: messageCentralConfig?.authToken || '',
-      authKey: messageCentralConfig?.authKey || '',
-      email: messageCentralConfig?.email || '',
+      customerId: cleanEnvValue(messageCentralConfig?.customerId),
+      authToken: cleanEnvValue(messageCentralConfig?.authToken),
+      authKey: cleanEnvValue(messageCentralConfig?.authKey),
+      email: cleanEnvValue(messageCentralConfig?.email),
       otpLength: messageCentralConfig?.otpLength || 6,
-      baseUrl: (messageCentralConfig?.baseUrl || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
+      baseUrl: (cleanEnvValue(messageCentralConfig?.baseUrl) || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
     };
     return sendViaMessageCentral({ toMobile, mcConfig: mc, fetchImpl, timeoutMs });
   }

@@ -82,6 +82,9 @@ export function normalizeMobileNumber(mobile) {
   const trimmed = String(mobile || '').trim();
   if (!trimmed) return '';
   let digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 13 && digits.startsWith('910')) {
+    digits = digits.slice(3);
+  }
   if (digits.length === 11 && digits.startsWith('0')) {
     digits = digits.slice(1);
   }

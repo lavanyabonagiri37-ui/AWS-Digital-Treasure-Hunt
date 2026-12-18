@@ -111,34 +111,71 @@ export const config = {
     senderFrom: cleanEnvValue(process.env.BREVO_SENDER_EMAIL || process.env.EMAIL_FROM),
   },
   sms: {
-    provider: (process.env.SMS_PROVIDER || '').trim().toLowerCase(),
+    provider: cleanEnvValue(process.env.SMS_PROVIDER).toLowerCase(),
     messageCentral: {
-      customerId: (process.env.MESSAGECENTRAL_CUSTOMER_ID || '').trim(),
-      authToken: (process.env.MESSAGECENTRAL_AUTH_TOKEN || '').trim(),
-      authKey: (process.env.MESSAGECENTRAL_AUTH_KEY || process.env.MESSAGECENTRAL_KEY || '').trim(),
-      email: (process.env.MESSAGECENTRAL_EMAIL || '').trim(),
-      otpLength: Math.min(8, Math.max(4, Number(process.env.MESSAGECENTRAL_OTP_LENGTH || 6))),
-      baseUrl: (process.env.MESSAGECENTRAL_BASE_URL || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
+      customerId: cleanEnvValue(process.env.MESSAGECENTRAL_CUSTOMER_ID),
+      authToken: cleanEnvValue(process.env.MESSAGECENTRAL_AUTH_TOKEN),
+      authKey: cleanEnvValue(process.env.MESSAGECENTRAL_AUTH_KEY || process.env.MESSAGECENTRAL_KEY),
+      email: cleanEnvValue(process.env.MESSAGECENTRAL_EMAIL),
+      otpLength: Math.min(8, Math.max(4, Number(cleanEnvValue(process.env.MESSAGECENTRAL_OTP_LENGTH) || 6))),
+      baseUrl: (cleanEnvValue(process.env.MESSAGECENTRAL_BASE_URL) || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
     },
-    twilioAccountSid: process.env.TWILIO_ACCOUNT_SID || '',
-    twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || '',
-    twilioFromNumber: process.env.TWILIO_FROM_NUMBER || '',
-    webhookUrl: process.env.SMS_WEBHOOK_URL || '',
-    apiKey: process.env.SMS_API_KEY || '',
-    timeoutMs: Number(process.env.SMS_TIMEOUT_MS || 10_000),
+    twilioAccountSid: cleanEnvValue(process.env.TWILIO_ACCOUNT_SID),
+    twilioAuthToken: cleanEnvValue(process.env.TWILIO_AUTH_TOKEN),
+    twilioFromNumber: cleanEnvValue(process.env.TWILIO_FROM_NUMBER),
+    webhookUrl: cleanEnvValue(process.env.SMS_WEBHOOK_URL),
+    apiKey: cleanEnvValue(process.env.SMS_API_KEY),
+    timeoutMs: Number(cleanEnvValue(process.env.SMS_TIMEOUT_MS) || 10_000),
   },
 };
+
+/**
+ * Safely inspect a JWT's `exp` claim without exposing or logging the token.
+ */
+export function inspectJwtExpiry(token) {
+  const cleaned = cleanEnvValue(token);
+  if (!cleaned) {
+    return { present: false, isJwt: false, expired: false, expIso: null };
+  }
+  const parts = cleaned.split('.');
+  if (parts.length !== 3) {
+    return { present: true, isJwt: false, expired: false, expIso: null };
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (typeof payload?.exp === 'number') {
+      const expMs = payload.exp * 1000;
+      return {
+        present: true,
+        isJwt: true,
+        expired: Date.now() >= expMs,
+        expIso: new Date(expMs).toISOString(),
+      };
+    }
+    return { present: true, isJwt: true, expired: false, expIso: null };
+  } catch {
+    return { present: true, isJwt: false, expired: false, expIso: null };
+  }
+}
 
 /**
  * Resolve the active SMS provider name from explicit SMS_PROVIDER or configured credentials.
  */
 export function resolveConfiguredSmsProvider(smsCfg = config.sms) {
-  const explicit = (smsCfg?.provider || '').trim().toLowerCase();
+  const explicit = cleanEnvValue(smsCfg?.provider).toLowerCase();
   if (explicit) return explicit;
   const mc = smsCfg?.messageCentral;
-  if (mc?.customerId || mc?.authToken || mc?.authKey) return 'messagecentral';
-  if (smsCfg?.twilioAccountSid || smsCfg?.twilioAuthToken || smsCfg?.twilioFromNumber) return 'twilio';
-  if (smsCfg?.webhookUrl) return 'webhook';
+  if (cleanEnvValue(mc?.customerId) || cleanEnvValue(mc?.authToken) || cleanEnvValue(mc?.authKey)) {
+    return 'messagecentral';
+  }
+  if (
+    cleanEnvValue(smsCfg?.twilioAccountSid) ||
+    cleanEnvValue(smsCfg?.twilioAuthToken) ||
+    cleanEnvValue(smsCfg?.twilioFromNumber)
+  ) {
+    return 'twilio';
+  }
+  if (cleanEnvValue(smsCfg?.webhookUrl)) return 'webhook';
   return 'none';
 }
 
@@ -244,6 +281,17 @@ export function validateStartupConfiguration(cfg = config) {
   if (resolvedSms === 'messagecentral') {
     if (hasFullMc) {
       smsProvider = 'MESSAGECENTRAL_VERIFYNOW';
+      const tokenMeta = inspectJwtExpiry(mc?.authToken);
+      if (mc?.authToken && tokenMeta.isJwt && tokenMeta.expired && !mc?.authKey) {
+        warnings.push(
+          'MESSAGECENTRAL_AUTH_TOKEN is an expired JWT and MESSAGECENTRAL_AUTH_KEY is not set; mobile OTP sending will fail with 401 until refreshed.'
+        );
+      }
+      if (mc?.authToken && !tokenMeta.isJwt && !mc?.authKey) {
+        warnings.push(
+          'MESSAGECENTRAL_AUTH_TOKEN is not in JWT format; verify it is an Auth Token (not the Base64 Auth Key) or set MESSAGECENTRAL_AUTH_KEY.'
+        );
+      }
     } else {
       warnings.push(
         'Message Central VerifyNow configuration is incomplete (MESSAGECENTRAL_CUSTOMER_ID and MESSAGECENTRAL_AUTH_TOKEN or MESSAGECENTRAL_AUTH_KEY are required).'

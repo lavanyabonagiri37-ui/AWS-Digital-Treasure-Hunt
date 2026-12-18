@@ -1,4 +1,4 @@
-import { config, validateStartupConfiguration } from './config.js';
+import { config, inspectJwtExpiry, resolveConfiguredSmsProvider, validateStartupConfiguration } from './config.js';
 import { createDatabase } from './db/database.js';
 import { createApp } from './app.js';
 import { verifySmtpConnection } from './utils/email.js';
@@ -69,6 +69,14 @@ const server = app.listen(config.port, () => {
           `[STARTUP_SMTP_DIAGNOSTIC] status=failed code=${err?.code || 'SMTP_ERROR'} reason=${err?.extra?.smtpReason || 'UNKNOWN'} host=${config.smtp.host} port=${config.smtp.port} secure=${config.smtp.secure}`
         );
       });
+  }
+
+  if (resolveConfiguredSmsProvider(config.sms) === 'messagecentral') {
+    const mc = config.sms.messageCentral;
+    const tokenMeta = inspectJwtExpiry(mc.authToken);
+    console.log(
+      `[STARTUP_SMS_DIAGNOSTIC] provider=messagecentral hasCustomerId=${Boolean(mc.customerId)} hasAuthToken=${tokenMeta.present} authTokenIsJwt=${tokenMeta.isJwt} authTokenExpired=${tokenMeta.expired} hasAuthKey=${Boolean(mc.authKey)} otpLength=${mc.otpLength} baseUrl=${mc.baseUrl}`
+    );
   }
 });
 
