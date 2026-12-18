@@ -30,6 +30,8 @@ services:
         value: "5"
 
       # --- REQUIRED: Supabase PostgreSQL & Public App URL ---
+      # Must be Supabase Session Pooler URI (no quotes):
+      # postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres
       - key: DATABASE_URL
         sync: false
       - key: APP_ORIGIN
@@ -52,6 +54,7 @@ services:
         value: "465"
       - key: SMTP_SECURE
         value: "true"
+      # Set your full Gmail address and 16-char Google App Password in Render Environment Variables
       - key: SMTP_USER
         sync: false
       - key: SMTP_PASS

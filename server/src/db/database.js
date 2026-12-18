@@ -3,8 +3,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import { config } from '../config.js';
+import { parsePostgresConnectionString } from './pgConnection.js';
 import { initializePostgresSchema } from './pgSchema.js';
 import { initializeSchema } from './schema.js';
+
+export { parsePostgresConnectionString };
 
 // Parse PostgreSQL INT8 (BIGINT / COUNT) and NUMERIC into JS numbers for parity with SQLite
 pg.types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
@@ -78,17 +81,49 @@ class PgQueryExecutor {
   }
 }
 
+function enrichPostgresStartupError(err, meta) {
+  const location = `${meta.host}:${meta.port}/${meta.database}`;
+  if (err?.code === '28P01') {
+    const wrapped = new Error(
+      `PostgreSQL password authentication failed (code 28P01) for user "${meta.user}" at "${location}". ` +
+        'Confirm DATABASE_URL uses your Supabase Session Pooler URI (postgresql://postgres.<project-ref>:<password>@<pooler-host>.pooler.supabase.com:5432/postgres) with the exact project password.'
+    );
+    wrapped.code = err.code;
+    return wrapped;
+  }
+  if (['ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN'].includes(err?.code)) {
+    const wrapped = new Error(
+      `Unable to reach PostgreSQL (${err.code}) at "${location}". ` +
+        'Verify your Supabase Session Pooler host/port and ensure IPv4 Session Pooler (*.pooler.supabase.com:5432) is used on Render.'
+    );
+    wrapped.code = err.code;
+    return wrapped;
+  }
+  return err;
+}
+
 export class PgDatabase extends PgQueryExecutor {
   constructor(connectionString, { ssl = config.pgSsl } = {}) {
+    const parsed = parsePostgresConnectionString(connectionString, { ssl });
+    if (parsed.meta.isSupabasePooler && parsed.meta.user === 'postgres') {
+      throw new Error(
+        `Invalid Supabase Session Pooler username "postgres" for host "${parsed.meta.host}". ` +
+          'Supabase Session Pooler requires the complete username "postgres.<project-reference>" in DATABASE_URL.'
+      );
+    }
+
     const pool = new pg.Pool({
-      connectionString,
-      ssl: ssl ? { rejectUnauthorized: false } : false,
+      ...parsed.poolConfig,
       max: 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
     });
+    pool.on('error', (err) => {
+      console.error('[PG_POOL_ERROR]', err?.code || 'PG_ERROR', err?.message || 'Unexpected PostgreSQL idle client error');
+    });
     super(pool);
     this.pool = pool;
+    this.connectionMeta = parsed.meta;
     this._schemaInitialized = false;
     this._initPromise = null;
   }
@@ -96,9 +131,14 @@ export class PgDatabase extends PgQueryExecutor {
   async ensureInitialized() {
     if (this._schemaInitialized) return;
     if (!this._initPromise) {
-      this._initPromise = initializePostgresSchema(this).then(() => {
-        this._schemaInitialized = true;
-      });
+      this._initPromise = initializePostgresSchema(this)
+        .then(() => {
+          this._schemaInitialized = true;
+        })
+        .catch((err) => {
+          this._initPromise = null;
+          throw enrichPostgresStartupError(err, this.connectionMeta);
+        });
     }
     await this._initPromise;
   }

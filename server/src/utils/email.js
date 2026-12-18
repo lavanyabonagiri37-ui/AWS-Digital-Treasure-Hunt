@@ -2,20 +2,73 @@ import nodemailer from 'nodemailer';
 import { config } from '../config.js';
 import { AppError } from '../services/quizEngine.js';
 
-let defaultTransporter = null;
-if (config.smtp.host && config.smtp.user && config.smtp.pass) {
-  defaultTransporter = nodemailer.createTransport({
-    host: config.smtp.host,
-    port: config.smtp.port,
-    secure: config.smtp.secure,
+export function createSmtpTransporter(smtpConfig = config.smtp) {
+  if (!smtpConfig?.host || !smtpConfig?.user || !smtpConfig?.pass) {
+    return null;
+  }
+  const port = Number(smtpConfig.port || 587);
+  const secure =
+    typeof smtpConfig.secure === 'boolean' ? smtpConfig.secure : port === 465;
+
+  return nodemailer.createTransport({
+    host: smtpConfig.host,
+    port,
+    secure,
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
     socketTimeout: 15_000,
     auth: {
-      user: config.smtp.user,
-      pass: config.smtp.pass,
+      user: smtpConfig.user,
+      pass: smtpConfig.pass,
     },
   });
+}
+
+let defaultTransporter = createSmtpTransporter(config.smtp);
+
+/**
+ * Safely verify SMTP connectivity/authentication without logging credentials.
+ */
+export async function verifySmtpConnection({ smtpConfig = config.smtp, transporter = null } = {}) {
+  const missing = [
+    !smtpConfig?.host ? 'SMTP_HOST' : null,
+    !smtpConfig?.user ? 'SMTP_USER' : null,
+    !smtpConfig?.pass ? 'SMTP_PASS' : null,
+  ].filter(Boolean);
+
+  if (!transporter && missing.length > 0) {
+    throw new AppError(
+      503,
+      missing.length === 3 ? 'SMTP_NOT_CONFIGURED' : 'SMTP_CONFIG_INCOMPLETE',
+      `Email SMTP configuration is incomplete (missing ${missing.join(', ')}).`
+    );
+  }
+
+  const activeTransporter =
+    transporter || (smtpConfig === config.smtp ? defaultTransporter : createSmtpTransporter(smtpConfig));
+
+  if (!activeTransporter) {
+    throw new AppError(503, 'SMTP_CONFIG_INCOMPLETE', 'Unable to initialize SMTP transporter.');
+  }
+
+  try {
+    await activeTransporter.verify();
+    return {
+      ok: true,
+      host: smtpConfig?.host || 'custom-transporter',
+      port: Number(smtpConfig?.port || 587),
+      secure: Boolean(smtpConfig?.secure),
+    };
+  } catch (err) {
+    const authFailure = err?.responseCode === 535 || err?.code === 'EAUTH';
+    throw new AppError(
+      502,
+      authFailure ? 'SMTP_AUTH_FAILED' : 'SMTP_CONNECTION_FAILED',
+      authFailure
+        ? 'SMTP authentication failed. For Gmail SMTP, verify SMTP_USER and use a 16-character Google App Password in SMTP_PASS.'
+        : 'Unable to reach SMTP server. Verify SMTP_HOST, SMTP_PORT, and SMTP_SECURE.'
+    );
+  }
 }
 
 function parseFromHeader(rawFrom) {
@@ -81,35 +134,21 @@ export async function sendVerificationEmail({
     }
   }
 
-  // 1. Prefer authenticated SMTP (e.g. Brevo SMTP relay: smtp-relay.brevo.com:587)
+  // 1. Prefer authenticated SMTP (Gmail SMTP: smtp.gmail.com:465 or Brevo SMTP: smtp-relay.brevo.com:587)
   if (smtpConfig?.host && !transporter) {
-    if (!smtpConfig.user || !smtpConfig.pass) {
+    const missing = [!smtpConfig.user ? 'SMTP_USER' : null, !smtpConfig.pass ? 'SMTP_PASS' : null].filter(Boolean);
+    if (missing.length > 0) {
       throw new AppError(
         503,
         'SMTP_CONFIG_INCOMPLETE',
-        'Email SMTP configuration is incomplete: SMTP_USER and SMTP_PASS are required when SMTP_HOST is configured.'
+        `Email SMTP configuration is incomplete (missing ${missing.join(', ')}; SMTP_USER and SMTP_PASS are required when SMTP_HOST is configured).`
       );
     }
   }
 
   const activeTransporter =
     transporter ||
-    (smtpConfig === config.smtp
-      ? defaultTransporter
-      : smtpConfig?.host && smtpConfig?.user && smtpConfig?.pass
-        ? nodemailer.createTransport({
-            host: smtpConfig.host,
-            port: smtpConfig.port,
-            secure: smtpConfig.secure,
-            connectionTimeout: 10_000,
-            greetingTimeout: 10_000,
-            socketTimeout: 15_000,
-            auth: {
-              user: smtpConfig.user,
-              pass: smtpConfig.pass,
-            },
-          })
-        : null);
+    (smtpConfig === config.smtp ? defaultTransporter : createSmtpTransporter(smtpConfig));
 
   if (activeTransporter) {
     try {
@@ -210,6 +249,6 @@ export async function sendVerificationEmail({
   throw new AppError(
     503,
     'SMTP_NOT_CONFIGURED',
-    'Email OTP delivery service (Brevo SMTP) is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.'
+    'Email OTP delivery service (Gmail/Brevo SMTP) is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS, and SMTP_FROM.'
   );
 }

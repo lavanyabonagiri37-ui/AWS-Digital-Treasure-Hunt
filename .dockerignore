@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+node_modules
+client/node_modules
+client/dist
+data
+backups
+*.db
+*.db-wal
+*.db-shm
+npm-debug.log*

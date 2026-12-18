@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanEnvValue, inspectPostgresConnectionString } from './db/pgConnection.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,17 +31,35 @@ function loadEnvFile(envPath) {
 
 loadEnvFile(path.join(ROOT_DIR, '.env'));
 
-const nodeEnv = process.env.NODE_ENV || 'development';
+const nodeEnv = cleanEnvValue(process.env.NODE_ENV) || 'development';
 const isProd = nodeEnv === 'production';
+
+/**
+ * Build normalized SMTP configuration (supports Gmail App Passwords with spaces and port 465 SSL defaults).
+ */
+export function buildSmtpConfig(env = process.env) {
+  const host = cleanEnvValue(env.SMTP_HOST);
+  const parsedPort = Number(cleanEnvValue(env.SMTP_PORT) || 587);
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 587;
+  const secureEnv = cleanEnvValue(env.SMTP_SECURE).toLowerCase();
+  const secure = secureEnv ? ['true', '1', 'yes'].includes(secureEnv) : port === 465;
+  const user = cleanEnvValue(env.SMTP_USER);
+  const rawPass = cleanEnvValue(env.SMTP_PASS);
+  const pass = host.toLowerCase() === 'smtp.gmail.com' ? rawPass.replace(/\s+/g, '') : rawPass;
+  const fromEnv = cleanEnvValue(env.SMTP_FROM);
+  const from = fromEnv || (user ? `AWS Digital Treasure Hunt <${user}>` : 'AWS Digital Treasure Hunt <no-reply@awsclub.edu>');
+
+  return { host, port, secure, user, pass, from };
+}
 
 export const config = {
   nodeEnv,
   isProd,
   port: Number(process.env.PORT || 4000),
-  appOrigin: process.env.APP_ORIGIN || 'http://localhost:5173',
-  trustProxy: process.env.TRUST_PROXY === 'true',
-  databaseUrl: process.env.DATABASE_URL || '',
-  pgSsl: process.env.PG_SSL !== 'false',
+  appOrigin: cleanEnvValue(process.env.APP_ORIGIN) || 'http://localhost:5173',
+  trustProxy: cleanEnvValue(process.env.TRUST_PROXY).toLowerCase() === 'true',
+  databaseUrl: cleanEnvValue(process.env.DATABASE_URL),
+  pgSsl: cleanEnvValue(process.env.PG_SSL).toLowerCase() !== 'false',
   dbPath: path.resolve(ROOT_DIR, process.env.DB_PATH || './data/treasure-hunt.db'),
   sessionSecret: process.env.SESSION_SECRET || 'dev-only-treasure-hunt-session-secret-change-in-prod',
   cookieSecure: process.env.COOKIE_SECURE === 'true' || isProd,
@@ -59,14 +78,7 @@ export const config = {
     fullName: process.env.ADMIN_FULL_NAME || 'AWS Club Lead Admin',
     password: process.env.ADMIN_PASSWORD || 'ChangeMe!AwsHunt2026',
   },
-  smtp: {
-    host: process.env.SMTP_HOST || '',
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: process.env.SMTP_SECURE === 'true',
-    user: process.env.SMTP_USER || '',
-    pass: process.env.SMTP_PASS || '',
-    from: process.env.SMTP_FROM || 'AWS Digital Treasure Hunt <no-reply@awsclub.edu>',
-  },
+  smtp: buildSmtpConfig(process.env),
   emailApi: {
     brevoApiKey: process.env.BREVO_API_KEY || '',
     resendApiKey: process.env.RESEND_API_KEY || '',
@@ -125,18 +137,47 @@ export function validateStartupConfiguration(cfg = config) {
     }
   }
 
+  if (cfg.databaseUrl) {
+    const inspected = inspectPostgresConnectionString(cfg.databaseUrl, { ssl: cfg.pgSsl });
+    if (!inspected.ok) {
+      errors.push(`DATABASE_URL is invalid: ${inspected.error}`);
+    } else if (inspected.meta.isSupabasePooler && inspected.meta.user === 'postgres') {
+      errors.push(
+        `DATABASE_URL uses Supabase Session Pooler (${inspected.meta.host}) with bare username "postgres". Update it to "postgres.<project-reference>".`
+      );
+    } else if (inspected.meta.isSupabaseDirect) {
+      warnings.push(
+        `DATABASE_URL points to Supabase Direct connection (${inspected.meta.host}); Render Free containers require the IPv4-compatible Supabase Session Pooler (*.pooler.supabase.com:5432) with user "postgres.<project-reference>".`
+      );
+    }
+  }
+
   let emailProvider = 'NONE';
-  const hasAnySmtp = Boolean(cfg.smtp?.host || cfg.smtp?.user || cfg.smtp?.pass);
-  const hasFullSmtp = Boolean(cfg.smtp?.host && cfg.smtp?.user && cfg.smtp?.pass);
+  const smtpHost = cleanEnvValue(cfg.smtp?.host);
+  const smtpUser = cleanEnvValue(cfg.smtp?.user);
+  const smtpPass = cleanEnvValue(cfg.smtp?.pass);
+  const smtpPort = Number(cfg.smtp?.port || 587);
+  const hasAnySmtp = Boolean(smtpHost || smtpUser || smtpPass);
+  const hasFullSmtp = Boolean(smtpHost && smtpUser && smtpPass);
 
   if (hasFullSmtp) {
-    emailProvider = `SMTP (${cfg.smtp.host}:${cfg.smtp.port})`;
+    emailProvider = `SMTP (${smtpHost}:${smtpPort})`;
+    if (smtpHost.toLowerCase() === 'smtp.gmail.com' && smtpPort === 465 && cfg.smtp?.secure === false) {
+      warnings.push('Gmail SMTP on port 465 requires SMTP_SECURE=true.');
+    }
   } else if (cfg.emailApi?.brevoApiKey) {
     emailProvider = 'BREVO_HTTP_API';
   } else if (cfg.emailApi?.resendApiKey) {
     emailProvider = 'RESEND_HTTP_API';
   } else if (hasAnySmtp) {
-    warnings.push('Email SMTP configuration is incomplete (SMTP_HOST, SMTP_USER, and SMTP_PASS are required).');
+    const missingSmtp = [
+      !smtpHost ? 'SMTP_HOST' : null,
+      !smtpUser ? 'SMTP_USER' : null,
+      !smtpPass ? 'SMTP_PASS' : null,
+    ].filter(Boolean);
+    warnings.push(
+      `Email SMTP configuration is incomplete (missing ${missingSmtp.join(', ')}; SMTP_HOST, SMTP_USER, and SMTP_PASS are required).`
+    );
   } else {
     warnings.push('No Email OTP provider configured (configure Gmail/Brevo SMTP via SMTP_HOST/SMTP_USER/SMTP_PASS).');
   }
