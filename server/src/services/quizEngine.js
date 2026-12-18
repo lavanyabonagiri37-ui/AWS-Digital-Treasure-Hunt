@@ -429,7 +429,6 @@ export async function getExamParticipantCounts(db, connectedParticipantIds = new
     SELECT
       p.id,
       p.email_verified,
-      p.mobile_verified,
       qa.status AS attempt_status
     FROM participants p
     LEFT JOIN quiz_attempts qa
@@ -451,9 +450,9 @@ export async function getExamParticipantCounts(db, connectedParticipantIds = new
   let completedCount = 0;
 
   for (const r of rows) {
-    const isFullyVerified = Boolean(r.email_verified) && Boolean(r.mobile_verified);
-    if (isFullyVerified) verifiedCount += 1;
-    const isVerifiedOk = (!requireVerified || Boolean(r.email_verified)) && Boolean(r.mobile_verified);
+    const isEmailVerified = Boolean(r.email_verified);
+    if (isEmailVerified) verifiedCount += 1;
+    const isVerifiedOk = !requireVerified || isEmailVerified;
     if (r.attempt_status === 'IN_PROGRESS') {
       activeCount += 1;
       if (isVerifiedOk) eligibleCount += 1;
@@ -551,11 +550,11 @@ export async function startExamEvent(db, adminId, { connectedParticipantIds = ne
 
     for (const participantId of presentIds) {
       const participant = await tx.get(
-        'SELECT id, email_verified, mobile_verified FROM participants WHERE id = ?',
+        'SELECT id, email_verified FROM participants WHERE id = ?',
         participantId
       );
       if (!participant) continue;
-      if ((requireVerified && !participant.email_verified) || !participant.mobile_verified) continue;
+      if (requireVerified && !participant.email_verified) continue;
       if (await findConflictingOfficialAttemptParticipant(tx, participantId)) continue;
 
       const existingInSession = await tx.get(

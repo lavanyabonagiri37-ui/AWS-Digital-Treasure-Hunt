@@ -145,7 +145,7 @@ test('Gmail SMTP error classification, placeholder SMTP_FROM cleanup, diagnostic
   assert.equal(fallbackResult.deliveredVia, 'brevo-api');
 });
 
-test('Registration and Email OTP resend handle SMTP auth/timeout failures gracefully without leaving partial records or wasting SMS', async () => {
+test('Registration and Email OTP resend handle SMTP auth/timeout failures gracefully without leaving partial records', async () => {
   const errLogs = [];
   const warnLogs = [];
   const origErr = console.error;
@@ -170,8 +170,7 @@ test('Registration and Email OTP resend handle SMTP auth/timeout failures gracef
     password: 'StrongPassword!123',
   };
 
-  // 1. SMTP EAUTH failure during /register rolls back row & does not invoke SMS
-  let smsCallCount = 0;
+  // 1. SMTP EAUTH failure during /register rolls back unverified row cleanly
   const dbAuthFail = createDatabase(':memory:');
   const appAuthFail = createApp({
     db: dbAuthFail,
@@ -183,10 +182,6 @@ test('Registration and Email OTP resend handle SMTP auth/timeout failures gracef
         });
       },
     },
-    smsFetchImpl: async () => {
-      smsCallCount += 1;
-      return { ok: true, status: 200, json: async () => ({ data: { verificationId: 'vid-unused' } }) };
-    },
   });
 
   // 2. SMTP ETIMEDOUT failure during /register rolls back row with 504 SMTP_CONNECTION_TIMEOUT
@@ -197,10 +192,6 @@ test('Registration and Email OTP resend handle SMTP auth/timeout failures gracef
       sendMail: async () => {
         throw Object.assign(new Error('Connection timeout'), { code: 'ETIMEDOUT', command: 'CONN' });
       },
-    },
-    smsFetchImpl: async () => {
-      smsCallCount += 1;
-      return { ok: true, status: 200, json: async () => ({ data: { verificationId: 'vid-unused' } }) };
     },
   });
 
@@ -225,12 +216,6 @@ test('Registration and Email OTP resend handle SMTP auth/timeout failures gracef
         return { messageId: `<msg-${mailAttempt}@gmail.com>`, accepted: [mail.to] };
       },
     },
-    smsFetchImpl: async (url) => {
-      if (String(url).includes('/verification/v3/send')) {
-        return { ok: true, status: 200, json: async () => ({ responseCode: 200, data: { verificationId: 'mc-vid-1' } }) };
-      }
-      return { ok: true, status: 200, json: async () => ({ responseCode: 200, data: { verificationStatus: 'VERIFICATION_COMPLETED' } }) };
-    },
   });
 
   try {
@@ -243,7 +228,6 @@ test('Registration and Email OTP resend handle SMTP auth/timeout failures gracef
     assert.equal(regAuthErr.status, 502);
     assert.equal(regAuthErr.data.error, 'SMTP_AUTH_FAILED');
     assert.equal((await dbAuthFail.get('SELECT COUNT(*) AS cnt FROM participants')).cnt, 0);
-    assert.equal(smsCallCount, 0);
 
     await appTimeout.ready;
     const regTimeout = await dispatchJson(appTimeout, {
@@ -254,7 +238,6 @@ test('Registration and Email OTP resend handle SMTP auth/timeout failures gracef
     assert.equal(regTimeout.status, 504);
     assert.equal(regTimeout.data.error, 'SMTP_CONNECTION_TIMEOUT');
     assert.equal((await dbTimeout.get('SELECT COUNT(*) AS cnt FROM participants')).cnt, 0);
-    assert.equal(smsCallCount, 0);
 
     await appSuccess.ready;
     const regOk = await dispatchJson(appSuccess, {
@@ -419,14 +402,18 @@ test('Brevo HTTPS API works directly when BREVO_API_KEY is set alongside Render 
       (err) => err.status === 502 && err.code === 'BREVO_AUTH_FAILED'
     );
 
-    // 3. End-to-end /api/auth/register via config.emailApi.brevoApiKey (mocked SMS too, zero real SMS)
+    // 3. End-to-end /api/auth/register via Brevo Email OTP ONLY -> verify email -> login cleanly
     config.emailApi.brevoApiKey = 'xkeysib-e2e-brevo-key';
     config.emailApi.senderFrom = 'AWS Digital Treasure Hunt <verified-sender@gmail.com>';
     config.emailApi.provider = '';
 
+    const dispatchedEmails = [];
     const db = createDatabase(':memory:');
     const app = createApp({
       db,
+      onOtpDispatched: (evt) => {
+        if (evt.channel === 'EMAIL') dispatchedEmails.push(evt.code);
+      },
       emailFetchImpl: async (url, init) => {
         const parsedPayload = JSON.parse(init.body);
         assert.equal(url, 'https://api.brevo.com/v3/smtp/email');
@@ -438,11 +425,6 @@ test('Brevo HTTPS API works directly when BREVO_API_KEY is set alongside Render 
           json: async () => ({ messageId: '<e2e-msg@brevo>' }),
         };
       },
-      smsFetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({ responseCode: 200, data: { verificationId: 'mock-mc-vid' } }),
-      }),
     });
 
     try {
@@ -464,6 +446,23 @@ test('Brevo HTTPS API works directly when BREVO_API_KEY is set alongside Render 
       assert.equal(regRes.status, 201);
       assert.equal(regRes.data.registered, true);
       assert.equal(regRes.data.participant.email, 'real.student@college.edu');
+
+      const verifyRes = await dispatchJson(app, {
+        method: 'POST',
+        path: '/api/auth/verify-email',
+        body: { email: 'real.student@college.edu', code: dispatchedEmails[0] },
+      });
+      assert.equal(verifyRes.status, 200);
+      assert.equal(verifyRes.data.emailVerified, true);
+      assert.equal(verifyRes.data.fullyVerified, true);
+
+      const loginRes = await dispatchJson(app, {
+        method: 'POST',
+        path: '/api/auth/login',
+        body: { email: 'real.student@college.edu', password: 'StudentPassword!2026' },
+      });
+      assert.equal(loginRes.status, 200);
+      assert.equal(loginRes.data.authenticated, true);
     } finally {
       app.examEventsHub?.closeAll();
       db.close();

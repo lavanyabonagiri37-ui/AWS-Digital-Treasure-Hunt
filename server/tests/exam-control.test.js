@@ -234,19 +234,13 @@ async function registerAndLoginStudent(app, idx) {
   assert.equal(reg.status, 201);
 
   const otps = app._otpStore.get(email);
-  assert.ok(otps?.emailOtp && otps?.mobileOtp);
+  assert.ok(otps?.emailOtp);
 
   const verifyEmail = await client.request('/api/auth/verify-email', {
     method: 'POST',
     body: { email, code: otps.emailOtp },
   });
   assert.equal(verifyEmail.status, 200);
-
-  const verifyMobile = await client.request('/api/auth/verify-mobile', {
-    method: 'POST',
-    body: { email, code: otps.mobileOtp },
-  });
-  assert.equal(verifyMobile.status, 200);
 
   const login = await client.request('/api/auth/login', {
     method: 'POST',

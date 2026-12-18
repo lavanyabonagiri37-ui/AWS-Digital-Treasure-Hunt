@@ -116,10 +116,6 @@ test('Gmail SMTP configuration normalization, missing env warnings, and safe ver
     cookieSecure: true,
     smtp: { host: 'smtp.gmail.com', port: 465, secure: true, user: '', pass: '' },
     emailApi: {},
-    sms: {
-      provider: 'messagecentral',
-      messageCentral: { customerId: 'C-123', authToken: 'mc-secret-token' },
-    },
   });
   assert.equal(incompleteCheck.ok, false);
   assert.ok(incompleteCheck.errors.some((e) => e.includes('postgres.<project-reference>')));

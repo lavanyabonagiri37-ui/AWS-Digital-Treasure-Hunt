@@ -16,7 +16,6 @@ import { AppError } from './services/quizEngine.js';
 export function createApp({
   db: rawOrAdaptedDb,
   onOtpDispatched = null,
-  smsFetchImpl = undefined,
   emailTransporter = null,
   emailFetchImpl = undefined,
 }) {
@@ -99,7 +98,7 @@ export function createApp({
     }
   });
 
-  app.use('/api/auth', createAuthRouter(db, { onOtpDispatched, smsFetchImpl, emailTransporter, emailFetchImpl }));
+  app.use('/api/auth', createAuthRouter(db, { onOtpDispatched, emailTransporter, emailFetchImpl }));
   app.use('/api/quiz', createQuizRouter(db, examEventsHub));
   app.use('/api/admin', createAdminRouter(db, examEventsHub));
 

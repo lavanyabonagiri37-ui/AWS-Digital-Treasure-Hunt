@@ -83,8 +83,7 @@ export function requireParticipantAuth(db) {
           p.college_roll_number,
           p.normalized_roll_number,
           p.participant_code,
-          p.email_verified,
-          p.mobile_verified
+          p.email_verified
         FROM sessions s
         JOIN participants p ON p.id = s.subject_id
         WHERE s.id = ? AND s.subject_type = 'PARTICIPANT'`,
@@ -100,13 +99,6 @@ export function requireParticipantAuth(db) {
         return res.status(403).json({
           error: 'EMAIL_NOT_VERIFIED',
           message: 'Please verify your email address with OTP before accessing the quiz.',
-        });
-      }
-
-      if (!row.mobile_verified) {
-        return res.status(403).json({
-          error: 'MOBILE_NOT_VERIFIED',
-          message: 'Please verify your mobile number with OTP before accessing the quiz.',
         });
       }
 
@@ -127,7 +119,6 @@ export function requireParticipantAuth(db) {
         normalizedRollNumber: row.normalized_roll_number,
         participantCode: row.participant_code,
         emailVerified: Boolean(row.email_verified),
-        mobileVerified: Boolean(row.mobile_verified),
       };
       req.participantSessionId = row.session_id;
       return next();

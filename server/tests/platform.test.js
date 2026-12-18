@@ -174,7 +174,7 @@ async function registerAndVerify(
   assert.equal(reg.data.devVerificationPreview, undefined);
 
   const otps = client.app._otpStore.get(normalizedEmail);
-  assert.ok(otps?.emailOtp && otps?.mobileOtp, 'Expected email and mobile OTPs dispatched internally');
+  assert.ok(otps?.emailOtp, 'Expected email OTP dispatched internally');
 
   const verifyEmail = await client.request('/api/auth/verify-email', {
     method: 'POST',
@@ -182,14 +182,8 @@ async function registerAndVerify(
   });
   assert.equal(verifyEmail.status, 200);
   assert.equal(verifyEmail.data.emailVerified, true);
-
-  const verifyMobile = await client.request('/api/auth/verify-mobile', {
-    method: 'POST',
-    body: { email, code: otps.mobileOtp },
-  });
-  assert.equal(verifyMobile.status, 200);
-  assert.equal(verifyMobile.data.verified, true);
-  assert.equal(verifyMobile.data.fullyVerified, true);
+  assert.equal(verifyEmail.data.verified, true);
+  assert.equal(verifyEmail.data.fullyVerified, true);
   return reg;
 }
 
@@ -268,26 +262,9 @@ test('Authentication: registration, normalized email deduplication, verification
     });
     assert.equal(verifyEmail.status, 200);
     assert.equal(verifyEmail.data.verified, true);
-    assert.equal(verifyEmail.data.fullyVerified, false);
+    assert.equal(verifyEmail.data.fullyVerified, true);
 
-    // Login still rejected before mobile verification
-    const mobilePendingLogin = await client.request('/api/auth/login', {
-      method: 'POST',
-      body: { email: 'aarav.sharma@college.edu', password: 'StrongPassword!123' },
-    });
-    assert.equal(mobilePendingLogin.status, 403);
-    assert.equal(mobilePendingLogin.data.error, 'MOBILE_NOT_VERIFIED');
-
-    // Verify using 6-digit mobile OTP
-    const verifyMobile = await client.request('/api/auth/verify-mobile', {
-      method: 'POST',
-      body: { email: 'aarav.sharma@college.edu', code: otps.mobileOtp },
-    });
-    assert.equal(verifyMobile.status, 200);
-    assert.equal(verifyMobile.data.verified, true);
-    assert.equal(verifyMobile.data.fullyVerified, true);
-
-    // Login succeeds after both email & mobile OTP verification
+    // Login succeeds immediately after Email OTP verification (no mobile OTP required)
     const login = await client.request('/api/auth/login', {
       method: 'POST',
       body: { email: 'aarav.sharma@college.edu', password: 'StrongPassword!123' },

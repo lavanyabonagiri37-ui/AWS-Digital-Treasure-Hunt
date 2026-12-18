@@ -260,7 +260,7 @@ export function createAdminRouter(db, examEventsHub = null) {
       const stats = await db.get(`
         SELECT
           (SELECT COUNT(*) FROM participants) AS total_participants,
-          (SELECT COUNT(*) FROM participants WHERE email_verified = 1 AND mobile_verified = 1) AS verified_participants,
+          (SELECT COUNT(*) FROM participants WHERE email_verified = 1) AS verified_participants,
           (SELECT COUNT(*) FROM duplicate_registration_attempts) AS duplicate_registration_blocks,
           (SELECT COUNT(*) FROM quiz_attempts WHERE is_valid_slot = 1) AS total_valid_attempts,
           (SELECT COUNT(*) FROM quiz_attempts WHERE is_valid_slot = 1 AND status = 'IN_PROGRESS') AS active_attempts,
@@ -323,9 +323,7 @@ export function createAdminRouter(db, examEventsHub = null) {
           p.college_roll_number,
           p.participant_code,
           p.email_verified,
-          p.mobile_verified,
           p.verified_at,
-          p.mobile_verified_at,
           p.created_at,
           qa.id AS attempt_id,
           qa.status AS attempt_status,
@@ -359,7 +357,7 @@ export function createAdminRouter(db, examEventsHub = null) {
           exam_stage = 'ACTIVE';
         } else if (['COMPLETED', 'TERMINATED', 'DISQUALIFIED'].includes(r.attempt_status)) {
           exam_stage = 'COMPLETED';
-        } else if ((requireVerified && !r.email_verified) || !r.mobile_verified) {
+        } else if (requireVerified && !r.email_verified) {
           exam_stage = 'UNVERIFIED';
         }
         return {
@@ -607,7 +605,7 @@ export function createAdminRouter(db, examEventsHub = null) {
         SELECT
           id, full_name, normalized_email, mobile_number,
           college_name, normalized_college_name, department, academic_year,
-          college_roll_number, participant_code, email_verified, mobile_verified, created_at
+          college_roll_number, participant_code, email_verified, created_at
         FROM participants
         ORDER BY created_at DESC
       `);
@@ -647,7 +645,6 @@ export function createAdminRouter(db, examEventsHub = null) {
               collegeName: m.college_name,
               collegeRollNumber: m.college_roll_number,
               emailVerified: Boolean(m.email_verified),
-              mobileVerified: Boolean(m.mobile_verified),
             })),
           });
         }
@@ -668,7 +665,6 @@ export function createAdminRouter(db, examEventsHub = null) {
               collegeName: m.college_name,
               collegeRollNumber: m.college_roll_number,
               emailVerified: Boolean(m.email_verified),
-              mobileVerified: Boolean(m.mobile_verified),
             })),
           });
         }
@@ -682,7 +678,7 @@ export function createAdminRouter(db, examEventsHub = null) {
       };
 
       const unverifiedPendingCount = allParticipants.filter(
-        (p) => !p.email_verified || !p.mobile_verified
+        (p) => !p.email_verified
       ).length;
 
       return res.json({
@@ -967,7 +963,6 @@ export function createAdminRouter(db, examEventsHub = null) {
           p.academic_year,
           p.college_roll_number,
           p.email_verified,
-          p.mobile_verified,
           qa.attempt_number,
           qa.status AS attempt_status,
           qa.score,
@@ -1003,7 +998,6 @@ export function createAdminRouter(db, examEventsHub = null) {
         'Year',
         'College Roll Number',
         'Email Verified',
-        'Mobile Verified',
         'Attempt Status',
         'Score (/100)',
         'Correct',
@@ -1029,7 +1023,6 @@ export function createAdminRouter(db, examEventsHub = null) {
           r.academic_year || '',
           r.college_roll_number || '',
           r.email_verified ? 'Yes' : 'No',
-          r.mobile_verified ? 'Yes' : 'No',
           r.attempt_status || 'NOT_STARTED',
           r.score ?? '',
           r.correct_count ?? '',

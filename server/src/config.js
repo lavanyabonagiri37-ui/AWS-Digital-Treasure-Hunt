@@ -110,77 +110,10 @@ export const config = {
     resendApiKey: cleanEnvValue(process.env.RESEND_API_KEY),
     senderFrom: cleanEnvValue(process.env.BREVO_SENDER_EMAIL || process.env.EMAIL_FROM),
   },
-  sms: {
-    provider: cleanEnvValue(process.env.SMS_PROVIDER).toLowerCase(),
-    messageCentral: {
-      customerId: cleanEnvValue(process.env.MESSAGECENTRAL_CUSTOMER_ID),
-      authToken: cleanEnvValue(process.env.MESSAGECENTRAL_AUTH_TOKEN),
-      authKey: cleanEnvValue(process.env.MESSAGECENTRAL_AUTH_KEY || process.env.MESSAGECENTRAL_KEY),
-      email: cleanEnvValue(process.env.MESSAGECENTRAL_EMAIL),
-      otpLength: Math.min(8, Math.max(4, Number(cleanEnvValue(process.env.MESSAGECENTRAL_OTP_LENGTH) || 6))),
-      baseUrl: (cleanEnvValue(process.env.MESSAGECENTRAL_BASE_URL) || 'https://cpaas.messagecentral.com').replace(/\/+$/, ''),
-    },
-    twilioAccountSid: cleanEnvValue(process.env.TWILIO_ACCOUNT_SID),
-    twilioAuthToken: cleanEnvValue(process.env.TWILIO_AUTH_TOKEN),
-    twilioFromNumber: cleanEnvValue(process.env.TWILIO_FROM_NUMBER),
-    webhookUrl: cleanEnvValue(process.env.SMS_WEBHOOK_URL),
-    apiKey: cleanEnvValue(process.env.SMS_API_KEY),
-    timeoutMs: Number(cleanEnvValue(process.env.SMS_TIMEOUT_MS) || 10_000),
-  },
 };
 
 /**
- * Safely inspect a JWT's `exp` claim without exposing or logging the token.
- */
-export function inspectJwtExpiry(token) {
-  const cleaned = cleanEnvValue(token);
-  if (!cleaned) {
-    return { present: false, isJwt: false, expired: false, expIso: null };
-  }
-  const parts = cleaned.split('.');
-  if (parts.length !== 3) {
-    return { present: true, isJwt: false, expired: false, expIso: null };
-  }
-  try {
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    if (typeof payload?.exp === 'number') {
-      const expMs = payload.exp * 1000;
-      return {
-        present: true,
-        isJwt: true,
-        expired: Date.now() >= expMs,
-        expIso: new Date(expMs).toISOString(),
-      };
-    }
-    return { present: true, isJwt: true, expired: false, expIso: null };
-  } catch {
-    return { present: true, isJwt: false, expired: false, expIso: null };
-  }
-}
-
-/**
- * Resolve the active SMS provider name from explicit SMS_PROVIDER or configured credentials.
- */
-export function resolveConfiguredSmsProvider(smsCfg = config.sms) {
-  const explicit = cleanEnvValue(smsCfg?.provider).toLowerCase();
-  if (explicit) return explicit;
-  const mc = smsCfg?.messageCentral;
-  if (cleanEnvValue(mc?.customerId) || cleanEnvValue(mc?.authToken) || cleanEnvValue(mc?.authKey)) {
-    return 'messagecentral';
-  }
-  if (
-    cleanEnvValue(smsCfg?.twilioAccountSid) ||
-    cleanEnvValue(smsCfg?.twilioAuthToken) ||
-    cleanEnvValue(smsCfg?.twilioFromNumber)
-  ) {
-    return 'twilio';
-  }
-  if (cleanEnvValue(smsCfg?.webhookUrl)) return 'webhook';
-  return 'none';
-}
-
-/**
- * Validate production & OTP provider readiness at startup without logging or returning secrets.
+ * Validate production & Email OTP provider readiness at startup without logging or returning secrets.
  */
 export function validateStartupConfiguration(cfg = config) {
   const errors = [];
@@ -264,52 +197,8 @@ export function validateStartupConfiguration(cfg = config) {
       `Email SMTP configuration is incomplete (missing ${missingSmtp.join(', ')}; SMTP_HOST, SMTP_USER, and SMTP_PASS are required).`
     );
   } else {
-    warnings.push('No Email OTP provider configured (configure Gmail/Brevo SMTP via SMTP_HOST/SMTP_USER/SMTP_PASS).');
-  }
-
-  let smsProvider = 'NONE';
-  const resolvedSms = resolveConfiguredSmsProvider(cfg.sms);
-  const mc = cfg.sms?.messageCentral;
-  const hasFullMc = Boolean(mc?.customerId && (mc?.authToken || mc?.authKey));
-  const hasAnyTwilio = Boolean(
-    cfg.sms?.twilioAccountSid || cfg.sms?.twilioAuthToken || cfg.sms?.twilioFromNumber
-  );
-  const hasFullTwilio = Boolean(
-    cfg.sms?.twilioAccountSid && cfg.sms?.twilioAuthToken && cfg.sms?.twilioFromNumber
-  );
-
-  if (resolvedSms === 'messagecentral') {
-    if (hasFullMc) {
-      smsProvider = 'MESSAGECENTRAL_VERIFYNOW';
-      const tokenMeta = inspectJwtExpiry(mc?.authToken);
-      if (mc?.authToken && tokenMeta.isJwt && tokenMeta.expired && !mc?.authKey) {
-        warnings.push(
-          'MESSAGECENTRAL_AUTH_TOKEN is an expired JWT and MESSAGECENTRAL_AUTH_KEY is not set; mobile OTP sending will fail with 401 until refreshed.'
-        );
-      }
-      if (mc?.authToken && !tokenMeta.isJwt && !mc?.authKey) {
-        warnings.push(
-          'MESSAGECENTRAL_AUTH_TOKEN is not in JWT format; verify it is an Auth Token (not the Base64 Auth Key) or set MESSAGECENTRAL_AUTH_KEY.'
-        );
-      }
-    } else {
-      warnings.push(
-        'Message Central VerifyNow configuration is incomplete (MESSAGECENTRAL_CUSTOMER_ID and MESSAGECENTRAL_AUTH_TOKEN or MESSAGECENTRAL_AUTH_KEY are required).'
-      );
-    }
-  } else if (resolvedSms === 'twilio') {
-    if (hasFullTwilio) {
-      smsProvider = 'TWILIO_SMS';
-    } else if (hasAnyTwilio) {
-      warnings.push(
-        'Twilio SMS configuration is incomplete (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER are all required).'
-      );
-    }
-  } else if (resolvedSms === 'webhook' && cfg.sms?.webhookUrl) {
-    smsProvider = 'SMS_WEBHOOK';
-  } else {
     warnings.push(
-      'No Mobile SMS OTP provider configured (configure Message Central VerifyNow, Twilio, or SMS_WEBHOOK_URL; registrations will return 503 SMS_NOT_CONFIGURED until set).'
+      'No Email OTP provider configured (configure BREVO_API_KEY or SMTP_HOST/SMTP_USER/SMTP_PASS).'
     );
   }
 
@@ -318,6 +207,5 @@ export function validateStartupConfiguration(cfg = config) {
     errors,
     warnings,
     emailProvider,
-    smsProvider,
   };
 }

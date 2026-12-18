@@ -7,7 +7,6 @@ import {
   KeyRound,
   Lock,
   Mail,
-  Phone,
   Shield,
   Sparkles,
   Timer,
@@ -39,12 +38,9 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
   });
   const [verifyForm, setVerifyForm] = useState({
     email: '',
-    mobileNumber: '',
     emailCode: '',
-    mobileCode: '',
     token: searchParams.get('token') || '',
     emailVerified: false,
-    mobileVerified: false,
   });
 
   useEffect(() => {
@@ -71,11 +67,11 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
           ...prev,
           email: res.email || prev.email,
           emailVerified: true,
-          mobileVerified: Boolean(res.mobileVerified),
           token: '',
         }));
-        setSuccessMsg(res.message || 'Email verified! Complete Mobile OTP verification if pending.');
-        if (res.fullyVerified) {
+        setSuccessMsg(res.message || 'Email verified successfully! You can now log in.');
+        if (res.verified || res.emailVerified) {
+          setLoginForm((prev) => ({ ...prev, email: res.email || prev.email }));
           setTab('login');
         }
       } catch (err) {
@@ -99,12 +95,11 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
       await onAuthChange();
       navigate('/briefing');
     } catch (err) {
-      if (err.code === 'EMAIL_NOT_VERIFIED' || err.code === 'MOBILE_NOT_VERIFIED') {
+      if (err.code === 'EMAIL_NOT_VERIFIED') {
         setVerifyForm((prev) => ({
           ...prev,
           email: err.data?.email || loginForm.email,
           emailVerified: Boolean(err.data?.emailVerified),
-          mobileVerified: Boolean(err.data?.mobileVerified),
         }));
         setTab('verify');
       }
@@ -131,12 +126,9 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
       setSuccessMsg(res.message);
       setVerifyForm({
         email: regForm.email.trim().toLowerCase(),
-        mobileNumber: regForm.mobileNumber.trim(),
         emailCode: '',
-        mobileCode: '',
         token: '',
         emailVerified: Boolean(res.participant?.emailVerified),
-        mobileVerified: Boolean(res.participant?.mobileVerified),
       });
       setTab('verify');
     } catch (err) {
@@ -163,44 +155,11 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
         ...prev,
         email: res.email || prev.email,
         emailVerified: true,
-        mobileVerified: Boolean(res.mobileVerified),
         emailCode: '',
         token: '',
       }));
       setSuccessMsg(res.message);
-      if (res.fullyVerified) {
-        setLoginForm((prev) => ({ ...prev, email: res.email || verifyForm.email }));
-        setTab('login');
-      }
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleVerifyMobile(e) {
-    e.preventDefault();
-    setError('');
-    setSuccessMsg('');
-    setLoading(true);
-    try {
-      const body = verifyForm.email
-        ? { email: verifyForm.email, code: verifyForm.mobileCode }
-        : { mobileNumber: verifyForm.mobileNumber, code: verifyForm.mobileCode };
-      const res = await apiFetch('/api/auth/verify-mobile', {
-        method: 'POST',
-        body,
-      });
-      setVerifyForm((prev) => ({
-        ...prev,
-        email: res.email || prev.email,
-        mobileVerified: true,
-        emailVerified: Boolean(res.emailVerified),
-        mobileCode: '',
-      }));
-      setSuccessMsg(res.message);
-      if (res.fullyVerified) {
+      if (res.verified || res.emailVerified) {
         setLoginForm((prev) => ({ ...prev, email: res.email || verifyForm.email }));
         setTab('login');
       }
@@ -231,28 +190,6 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
     }
   }
 
-  async function handleResendMobileOtp() {
-    if (!verifyForm.email && !verifyForm.mobileNumber) {
-      setError('Enter your registered email or mobile number to resend the Mobile OTP.');
-      return;
-    }
-    setError('');
-    setLoading(true);
-    try {
-      const res = await apiFetch('/api/auth/resend-mobile-otp', {
-        method: 'POST',
-        body: verifyForm.email
-          ? { email: verifyForm.email }
-          : { mobileNumber: verifyForm.mobileNumber },
-      });
-      setSuccessMsg(res.message);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }
-
   return (
     <main className="mx-auto grid max-w-6xl gap-8 px-4 py-8 sm:px-6 lg:grid-cols-12 lg:items-start lg:py-12">
       {/* Left Hero & Storyline */}
@@ -271,8 +208,8 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
 
         <p className="max-w-2xl text-base leading-relaxed text-slate-300">
           You are a <strong className="text-cyan-300">Cloud Detective</strong>. A mysterious digital
-          treasure is hidden inside the AWS cloud. Register once with verified email OTP, verified mobile
-          OTP, and your college roll number before entering the arena.
+          treasure is hidden inside the AWS cloud. Register once with verified email OTP, your
+          mobile number, and your college roll number before entering the arena.
         </p>
 
         <div className="grid gap-4 sm:grid-cols-3">
@@ -294,7 +231,7 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
             <Shield className="mb-2 h-5 w-5 text-purple-400" />
             <div className="font-display text-sm font-bold text-white">Verified Identity</div>
             <p className="mt-1 text-xs text-slate-400">
-              Dual Email & Mobile OTP plus unique College + Roll Number verification.
+              Email OTP plus unique Mobile & College Roll Number verification.
             </p>
           </div>
         </div>
@@ -424,7 +361,7 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Mobile Number (OTP)</label>
+                <label className="mb-1 block text-xs font-medium text-slate-300">Mobile Number</label>
                 <input
                   type="tel"
                   required
@@ -524,36 +461,25 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
               disabled={loading || (settings && !settings.registrationOpen)}
               className="w-full rounded-xl bg-gradient-to-r from-cyan-500 via-blue-600 to-purple-600 py-3 text-sm font-semibold text-white shadow-lg transition hover:brightness-110 disabled:opacity-50"
             >
-              {loading ? 'Registering & Issuing OTPs...' : 'Register Individual Account'}
+              {loading ? 'Registering & Sending Email OTP...' : 'Register Individual Account'}
             </button>
           </form>
         )}
 
         {tab === 'verify' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 text-xs">
+            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
               <div className="flex items-center gap-1.5">
                 <Mail className="h-3.5 w-3.5 text-cyan-400" />
-                <span className="text-slate-300">Email OTP:</span>
-                <span
-                  className={`font-bold ${
-                    verifyForm.emailVerified ? 'text-emerald-300' : 'text-amber-300'
-                  }`}
-                >
-                  {verifyForm.emailVerified ? 'Verified' : 'Pending'}
-                </span>
+                <span className="text-slate-300">Email OTP Status:</span>
               </div>
-              <div className="flex items-center gap-1.5">
-                <Phone className="h-3.5 w-3.5 text-purple-400" />
-                <span className="text-slate-300">Mobile OTP:</span>
-                <span
-                  className={`font-bold ${
-                    verifyForm.mobileVerified ? 'text-emerald-300' : 'text-amber-300'
-                  }`}
-                >
-                  {verifyForm.mobileVerified ? 'Verified' : 'Pending'}
-                </span>
-              </div>
+              <span
+                className={`font-bold ${
+                  verifyForm.emailVerified ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                {verifyForm.emailVerified ? 'Verified' : 'Pending'}
+              </span>
             </div>
 
             <div>
@@ -569,7 +495,7 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
 
             <form onSubmit={handleVerifyEmail} className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/40 p-3.5">
               <div className="flex items-center justify-between text-xs font-semibold text-cyan-300">
-                <span>1. Email OTP Verification</span>
+                <span>Email OTP Verification</span>
                 <button
                   type="button"
                   onClick={handleResendEmailOtp}
@@ -595,38 +521,6 @@ export default function LandingAuthPage({ participant, settings, onAuthChange })
                   className="shrink-0 rounded-xl bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
                 >
                   {verifyForm.emailVerified ? 'Done' : 'Verify'}
-                </button>
-              </div>
-            </form>
-
-            <form onSubmit={handleVerifyMobile} className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/40 p-3.5">
-              <div className="flex items-center justify-between text-xs font-semibold text-purple-300">
-                <span>2. Mobile OTP Verification</span>
-                <button
-                  type="button"
-                  onClick={handleResendMobileOtp}
-                  disabled={loading || verifyForm.mobileVerified}
-                  className="text-[11px] text-slate-400 underline hover:text-white disabled:opacity-40"
-                >
-                  Resend Mobile OTP
-                </button>
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  maxLength={6}
-                  disabled={verifyForm.mobileVerified}
-                  value={verifyForm.mobileCode}
-                  onChange={(e) => setVerifyForm({ ...verifyForm, mobileCode: e.target.value })}
-                  placeholder="6-digit Mobile OTP"
-                  className="font-mono-code w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 text-center text-sm tracking-[0.25em] text-purple-300 placeholder-slate-600 focus:border-purple-400 focus:outline-none disabled:opacity-50"
-                />
-                <button
-                  type="submit"
-                  disabled={loading || verifyForm.mobileVerified}
-                  className="shrink-0 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50"
-                >
-                  {verifyForm.mobileVerified ? 'Done' : 'Verify'}
                 </button>
               </div>
             </form>

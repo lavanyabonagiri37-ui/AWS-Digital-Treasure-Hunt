@@ -921,15 +921,6 @@ export default function AdminDashboardPage() {
                         >
                           Email: {p.email_verified ? 'Verified' : 'Pending'}
                         </span>
-                        <span
-                          className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
-                            p.mobile_verified
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-amber-500/20 text-amber-300'
-                          }`}
-                        >
-                          Mobile: {p.mobile_verified ? 'Verified' : 'Pending'}
-                        </span>
                       </div>
                     </td>
                     <td className="py-3 pr-3">

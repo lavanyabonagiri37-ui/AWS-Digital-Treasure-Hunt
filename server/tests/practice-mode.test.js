@@ -144,12 +144,6 @@ async function createLoggedInStudent(app) {
   });
   assert.equal(verifyEmail.status, 200);
 
-  const verifyMobile = await student.request('/api/auth/verify-mobile', {
-    method: 'POST',
-    body: { email, code: otps.mobileOtp },
-  });
-  assert.equal(verifyMobile.status, 200);
-
   const login = await student.request('/api/auth/login', {
     method: 'POST',
     body: { email, password: 'StrongPassword!2026' },

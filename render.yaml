@@ -47,56 +47,24 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
 
-      # --- REQUIRED: Email OTP Provider (Gmail SMTP default; change host/port for Brevo SMTP) ---
+      # --- REQUIRED: Email OTP Provider (Brevo HTTPS API on Port 443 — works on Render Free) ---
+      - key: BREVO_API_KEY
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      # Optional: Override sender for Brevo HTTPS API or enable Resend HTTPS fallback
+      - key: BREVO_SENDER_EMAIL
+        value: ""
+      - key: RESEND_API_KEY
+        value: ""
+      # Optional: SMTP fallback (note: Render Free blocks outbound SMTP ports 25/465/587)
       - key: SMTP_HOST
-        value: smtp.gmail.com
+        value: ""
       - key: SMTP_PORT
         value: "465"
       - key: SMTP_SECURE
         value: "true"
-      # Set your full Gmail address and 16-char Google App Password in Render Environment Variables
       - key: SMTP_USER
-        sync: false
+        value: ""
       - key: SMTP_PASS
-        sync: false
-      - key: SMTP_FROM
-        sync: false
-      # OPTIONAL HTTPS Email API fallback (Port 443). Important: Render Free blocks outbound SMTP ports 25/465/587;
-      # set BREVO_API_KEY or RESEND_API_KEY if deploying on Render Free and SMTP times out.
-      - key: BREVO_API_KEY
         value: ""
-      - key: RESEND_API_KEY
-        value: ""
-
-      # --- REQUIRED: Mobile OTP Provider (Message Central VerifyNow V3 - preferred) ---
-      - key: SMS_PROVIDER
-        value: messagecentral
-      - key: MESSAGECENTRAL_CUSTOMER_ID
-        sync: false
-      - key: MESSAGECENTRAL_AUTH_TOKEN
-        sync: false
-      # Optional: Base64-encoded account password for dynamic /auth/v1/authentication/token refresh
-      - key: MESSAGECENTRAL_AUTH_KEY
-        value: ""
-      - key: MESSAGECENTRAL_EMAIL
-        value: ""
-      - key: MESSAGECENTRAL_OTP_LENGTH
-        value: "6"
-      - key: MESSAGECENTRAL_BASE_URL
-        value: https://cpaas.messagecentral.com
-
-      # --- OPTIONAL: Alternative Twilio SMS (leave blank when using Message Central) ---
-      - key: TWILIO_ACCOUNT_SID
-        value: ""
-      - key: TWILIO_AUTH_TOKEN
-        value: ""
-      - key: TWILIO_FROM_NUMBER
-        value: ""
-
-      # --- OPTIONAL: Alternative SMS JSON Webhook Relay (leave blank when using Message Central) ---
-      - key: SMS_WEBHOOK_URL
-        value: ""
-      - key: SMS_API_KEY
-        value: ""
-      - key: SMS_TIMEOUT_MS
-        value: "10000"

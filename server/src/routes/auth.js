@@ -12,8 +12,6 @@ import {
   setAuthCookie,
 } from '../middleware/auth.js';
 import {
-  decryptSecret,
-  encryptSecret,
   generateToken,
   generateVerificationCode,
   hashPassword,
@@ -28,7 +26,6 @@ import {
 } from '../utils/crypto.js';
 import { sendVerificationEmail } from '../utils/email.js';
 import { createRateLimiter } from '../utils/rateLimit.js';
-import { sendMobileOtpSms, verifyMobileOtpSms } from '../utils/sms.js';
 import { getQuizSettings, serializePublicSettings } from '../services/quizEngine.js';
 
 const registerSchema = z.object({
@@ -66,25 +63,6 @@ const verifyEmailSchema = z.union([
     code: z.string().trim().regex(/^\d{6}$/, 'Email verification OTP must be 6 digits'),
   }),
 ]);
-
-const verifyMobileSchema = z
-  .object({
-    email: z.string().trim().email().optional(),
-    mobileNumber: z.string().trim().min(10).max(24).optional(),
-    code: z.string().trim().regex(/^\d{4,8}$/, 'Mobile OTP must be 4 to 8 digits'),
-  })
-  .refine((val) => Boolean(val.email || val.mobileNumber), {
-    message: 'Registered email or mobile number is required.',
-  });
-
-const resendMobileSchema = z
-  .object({
-    email: z.string().trim().email().optional(),
-    mobileNumber: z.string().trim().min(10).max(24).optional(),
-  })
-  .refine((val) => Boolean(val.email || val.mobileNumber), {
-    message: 'Registered email or mobile number is required.',
-  });
 
 const DUPLICATE_MESSAGES = {
   DUPLICATE_EMAIL:
@@ -144,8 +122,7 @@ function serializeParticipantProfile(row) {
     collegeRollNumber: row.college_roll_number || null,
     participantCode: row.participant_code,
     emailVerified: Boolean(row.email_verified),
-    mobileVerified: Boolean(row.mobile_verified),
-    fullyVerified: Boolean(row.email_verified) && Boolean(row.mobile_verified),
+    fullyVerified: Boolean(row.email_verified),
   };
 }
 
@@ -159,7 +136,7 @@ function mapUniqueConstraintError(err) {
 
 export function createAuthRouter(
   db,
-  { onOtpDispatched = null, smsFetchImpl = fetch, emailTransporter = null, emailFetchImpl = fetch } = {}
+  { onOtpDispatched = null, emailTransporter = null, emailFetchImpl = fetch } = {}
 ) {
   const router = express.Router();
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'auth' });
@@ -201,7 +178,6 @@ export function createAuthRouter(
       const now = Date.now();
       const rawToken = generateToken(24);
       const emailOtp = generateVerificationCode();
-      const mobileOtp = generateVerificationCode();
       const otpExpiresAt = now + config.verificationTtlMs;
       const passwordHash = hashPassword(parsed.password);
 
@@ -291,7 +267,7 @@ export function createAuthRouter(
               mobile_otp_hash, mobile_otp_expires_at,
               mobile_otp_attempts, mobile_otp_resend_count, mobile_otp_last_sent_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?) RETURNING id`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, ?, NULL, NULL, 0, 0, NULL, ?, ?) RETURNING id`,
             parsed.fullName,
             parsed.email.trim(),
             normalizedEmail,
@@ -307,9 +283,6 @@ export function createAuthRouter(
             passwordHash,
             sha256(rawToken),
             sha256(emailOtp),
-            otpExpiresAt,
-            now,
-            sha256(mobileOtp),
             otpExpiresAt,
             now,
             now,
@@ -348,7 +321,6 @@ export function createAuthRouter(
       const origin = req.headers.origin || config.appOrigin;
       const verificationUrl = `${origin}/verify-email?token=${encodeURIComponent(rawToken)}`;
 
-      let mobileResult = null;
       try {
         await sendVerificationEmail({
           toEmail: normalizedEmail,
@@ -360,38 +332,18 @@ export function createAuthRouter(
           transporter: emailTransporter,
           fetchImpl: emailFetchImpl,
         });
-
-        mobileResult = await sendMobileOtpSms({
-          toMobile: normalizedMobile,
-          toEmail: normalizedEmail,
-          fullName: parsed.fullName,
-          participantCode,
-          otpCode: mobileOtp,
-          onOtpDispatched,
-          fetchImpl: smsFetchImpl,
-        });
       } catch (deliveryErr) {
         await db.run(
-          'DELETE FROM participants WHERE id = ? AND email_verified = 0 AND mobile_verified = 0',
+          'DELETE FROM participants WHERE id = ? AND email_verified = 0',
           txOutcome.participantId
         );
         throw deliveryErr;
-      }
-
-      if (mobileResult?.verificationId) {
-        await db.run(
-          'UPDATE participants SET mobile_otp_hash = ?, updated_at = ? WHERE id = ?',
-          encryptSecret(mobileResult.verificationId, config.sessionSecret),
-          Date.now(),
-          txOutcome.participantId
-        );
       }
 
       return res.status(201).json({
         registered: true,
         requiresVerification: true,
         requiresEmailVerification: true,
-        requiresMobileVerification: true,
         participant: {
           fullName: parsed.fullName,
           email: normalizedEmail,
@@ -402,11 +354,9 @@ export function createAuthRouter(
           collegeRollNumber: parsed.collegeRollNumber.trim(),
           participantCode,
           emailVerified: false,
-          mobileVerified: false,
           fullyVerified: false,
         },
-        message:
-          'Registration created! Please verify BOTH your Email OTP and Mobile OTP before logging in.',
+        message: 'Registration created! Please verify your 6-digit Email OTP before logging in.',
       });
     } catch (err) {
       return next(err);
@@ -443,14 +393,11 @@ export function createAuthRouter(
         return res.json({
           verified: true,
           emailVerified: true,
-          mobileVerified: Boolean(participant.mobile_verified),
-          fullyVerified: Boolean(participant.mobile_verified),
+          fullyVerified: true,
           email: participant.normalized_email,
           maskedMobile: participant.mobile_number ? maskMobileNumber(participant.mobile_number) : null,
           participantCode: participant.participant_code,
-          message: participant.mobile_verified
-            ? 'Email and mobile are verified. You may log in.'
-            : 'Email is already verified. Complete Mobile OTP verification to log in.',
+          message: 'Email is already verified. You may now log in.',
         });
       }
 
@@ -500,176 +447,14 @@ export function createAuthRouter(
         participant.id
       );
 
-      const mobileVerified = Boolean(participant.mobile_verified);
       return res.json({
         verified: true,
         emailVerified: true,
-        mobileVerified,
-        fullyVerified: mobileVerified,
+        fullyVerified: true,
         email: participant.normalized_email,
         maskedMobile: participant.mobile_number ? maskMobileNumber(participant.mobile_number) : null,
         participantCode: participant.participant_code,
-        message: mobileVerified
-          ? 'Email and mobile verified successfully! You can now log in.'
-          : 'Email OTP verified! Next, verify your 6-digit Mobile OTP to activate login.',
-      });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  router.post('/verify-mobile', authLimiter, async (req, res, next) => {
-    try {
-      const payload = verifyMobileSchema.parse(req.body);
-      const now = Date.now();
-
-      let participant = null;
-      if (payload.email) {
-        participant = await db.get(
-          'SELECT * FROM participants WHERE normalized_email = ?',
-          normalizeEmail(payload.email)
-        );
-      } else if (payload.mobileNumber) {
-        const normMobile = normalizeMobileNumber(payload.mobileNumber);
-        if (normMobile) {
-          participant = await db.get(
-            'SELECT * FROM participants WHERE normalized_mobile = ?',
-            normMobile
-          );
-        }
-      }
-
-      if (!participant) {
-        return res.status(400).json({
-          error: 'INVALID_MOBILE_OTP',
-          message: 'Invalid verification details or Mobile OTP.',
-        });
-      }
-
-      if (participant.mobile_verified) {
-        return res.json({
-          verified: true,
-          mobileVerified: true,
-          emailVerified: Boolean(participant.email_verified),
-          fullyVerified: Boolean(participant.email_verified),
-          email: participant.normalized_email,
-          maskedMobile: participant.mobile_number ? maskMobileNumber(participant.mobile_number) : null,
-          participantCode: participant.participant_code,
-          message: participant.email_verified
-            ? 'Mobile and email verified. You may now log in.'
-            : 'Mobile number is already verified. Complete Email OTP verification to log in.',
-        });
-      }
-
-      if (!participant.mobile_otp_expires_at || participant.mobile_otp_expires_at < now) {
-        return res.status(410).json({
-          error: 'MOBILE_OTP_EXPIRED',
-          message: 'Mobile OTP has expired. Please request a new Mobile OTP.',
-        });
-      }
-
-      if ((participant.mobile_otp_attempts || 0) >= config.maxOtpAttempts) {
-        return res.status(429).json({
-          error: 'OTP_ATTEMPTS_EXCEEDED',
-          message: 'Too many invalid Mobile OTP attempts. Please request a new Mobile OTP.',
-        });
-      }
-
-      if (!participant.mobile_otp_hash) {
-        return res.status(400).json({
-          error: 'INVALID_MOBILE_OTP',
-          message: 'No active Mobile OTP session found. Please request a new Mobile OTP.',
-        });
-      }
-
-      if (participant.mobile_otp_hash.startsWith('mc:v1:')) {
-        const verificationId = decryptSecret(participant.mobile_otp_hash, config.sessionSecret);
-        if (!verificationId) {
-          return res.status(400).json({
-            error: 'INVALID_MOBILE_OTP',
-            message: 'Invalid verification session. Please request a new Mobile OTP.',
-          });
-        }
-        const validation = await verifyMobileOtpSms({
-          verificationId,
-          code: payload.code,
-          fetchImpl: smsFetchImpl,
-        });
-        if (!validation.verified) {
-          if (validation.reason === 'EXPIRED_OTP') {
-            return res.status(410).json({
-              error: 'MOBILE_OTP_EXPIRED',
-              message: 'Mobile OTP has expired. Please request a new Mobile OTP.',
-            });
-          }
-          await db.run(
-            'UPDATE participants SET mobile_otp_attempts = mobile_otp_attempts + 1, updated_at = ? WHERE id = ?',
-            now,
-            participant.id
-          );
-          return res.status(400).json({
-            error: 'INVALID_MOBILE_OTP',
-            message: 'Invalid Mobile OTP. Please check the verification code and try again.',
-          });
-        }
-      } else if (participant.mobile_otp_hash !== sha256(payload.code)) {
-        await db.run(
-          'UPDATE participants SET mobile_otp_attempts = mobile_otp_attempts + 1, updated_at = ? WHERE id = ?',
-          now,
-          participant.id
-        );
-        return res.status(400).json({
-          error: 'INVALID_MOBILE_OTP',
-          message: 'Invalid Mobile OTP. Please check the 6-digit code and try again.',
-        });
-      }
-
-      const duplicateVerified = await withTransaction(db, async (tx) => {
-        if (participant.normalized_mobile) {
-          const other = await tx.get(
-            'SELECT id FROM participants WHERE normalized_mobile = ? AND mobile_verified = 1 AND id != ?',
-            participant.normalized_mobile,
-            participant.id
-          );
-          if (other) {
-            return true;
-          }
-        }
-        await tx.run(
-          `UPDATE participants
-           SET mobile_verified = 1,
-               mobile_otp_hash = NULL,
-               mobile_otp_expires_at = NULL,
-               mobile_otp_attempts = 0,
-               mobile_verified_at = ?,
-               updated_at = ?
-           WHERE id = ?`,
-          now,
-          now,
-          participant.id
-        );
-        return false;
-      });
-
-      if (duplicateVerified) {
-        return res.status(409).json({
-          error: 'DUPLICATE_MOBILE',
-          message: DUPLICATE_MESSAGES.DUPLICATE_MOBILE,
-        });
-      }
-
-      const emailVerified = Boolean(participant.email_verified);
-      return res.json({
-        verified: true,
-        mobileVerified: true,
-        emailVerified,
-        fullyVerified: emailVerified,
-        email: participant.normalized_email,
-        maskedMobile: participant.mobile_number ? maskMobileNumber(participant.mobile_number) : null,
-        participantCode: participant.participant_code,
-        message: emailVerified
-          ? 'Mobile and email verified successfully! You can now log in to enter the Waiting Room.'
-          : 'Mobile OTP verified! Complete Email OTP verification to log in.',
+        message: 'Email OTP verified successfully! You can now log in to enter the Waiting Room.',
       });
     } catch (err) {
       return next(err);
@@ -767,105 +552,6 @@ export function createAuthRouter(
     }
   });
 
-  router.post('/resend-mobile-otp', authLimiter, async (req, res, next) => {
-    try {
-      const payload = resendMobileSchema.parse(req.body);
-      let participant = null;
-      if (payload.email) {
-        participant = await db.get(
-          'SELECT * FROM participants WHERE normalized_email = ?',
-          normalizeEmail(payload.email)
-        );
-      } else if (payload.mobileNumber) {
-        const normMobile = normalizeMobileNumber(payload.mobileNumber);
-        if (normMobile) {
-          participant = await db.get(
-            'SELECT * FROM participants WHERE normalized_mobile = ?',
-            normMobile
-          );
-        }
-      }
-
-      if (!participant || !participant.normalized_mobile) {
-        return res.json({
-          sent: true,
-          message: 'If an unverified mobile registration matches, a new Mobile OTP has been dispatched.',
-        });
-      }
-
-      if (participant.mobile_verified) {
-        return res.status(400).json({
-          error: 'ALREADY_VERIFIED',
-          message: 'This mobile number is already verified.',
-        });
-      }
-
-      const now = Date.now();
-      const resendCount = participant.mobile_otp_resend_count || 0;
-      if (resendCount >= config.maxOtpResends) {
-        return res.status(429).json({
-          error: 'OTP_RESEND_LIMIT_EXCEEDED',
-          message: 'Maximum Mobile OTP resend limit reached. Please contact the organizer or verify with your latest code.',
-        });
-      }
-
-      if (
-        participant.mobile_otp_last_sent_at &&
-        now - participant.mobile_otp_last_sent_at < config.otpResendCooldownMs
-      ) {
-        const waitSec = Math.ceil(
-          (config.otpResendCooldownMs - (now - participant.mobile_otp_last_sent_at)) / 1000
-        );
-        return res.status(429).json({
-          error: 'OTP_RESEND_COOLDOWN',
-          message: `Please wait ${waitSec}s before requesting a new Mobile OTP.`,
-          retryAfterSeconds: waitSec,
-        });
-      }
-
-      const mobileOtp = generateVerificationCode();
-      const expiresAt = now + config.verificationTtlMs;
-
-      const smsOutcome = await sendMobileOtpSms({
-        toMobile: participant.normalized_mobile,
-        toEmail: participant.normalized_email,
-        fullName: participant.full_name,
-        participantCode: participant.participant_code,
-        otpCode: mobileOtp,
-        onOtpDispatched,
-        fetchImpl: smsFetchImpl,
-      });
-
-      const storedMobileOtpToken = smsOutcome?.verificationId
-        ? encryptSecret(smsOutcome.verificationId, config.sessionSecret)
-        : sha256(mobileOtp);
-
-      await db.run(
-        `UPDATE participants
-         SET mobile_otp_hash = ?,
-             mobile_otp_expires_at = ?,
-             mobile_otp_attempts = 0,
-             mobile_otp_resend_count = ?,
-             mobile_otp_last_sent_at = ?,
-             updated_at = ?
-         WHERE id = ?`,
-        storedMobileOtpToken,
-        expiresAt,
-        resendCount + 1,
-        now,
-        now,
-        participant.id
-      );
-
-      return res.json({
-        sent: true,
-        message: 'A new Mobile OTP has been dispatched to your registered mobile number.',
-      });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
   router.post('/login', authLimiter, async (req, res, next) => {
     try {
       const parsed = loginSchema.parse(req.body);
@@ -890,18 +576,6 @@ export function createAuthRouter(
           email: participant.normalized_email,
           maskedMobile: participant.mobile_number ? maskMobileNumber(participant.mobile_number) : null,
           emailVerified: false,
-          mobileVerified: Boolean(participant.mobile_verified),
-        });
-      }
-
-      if (!participant.mobile_verified) {
-        return res.status(403).json({
-          error: 'MOBILE_NOT_VERIFIED',
-          message: 'Please verify your mobile number with OTP before logging in.',
-          email: participant.normalized_email,
-          maskedMobile: participant.mobile_number ? maskMobileNumber(participant.mobile_number) : null,
-          emailVerified: Boolean(participant.email_verified),
-          mobileVerified: false,
         });
       }
 
