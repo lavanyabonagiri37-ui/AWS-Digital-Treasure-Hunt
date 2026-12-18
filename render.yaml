@@ -61,6 +61,12 @@ services:
         sync: false
       - key: SMTP_FROM
         sync: false
+      # OPTIONAL HTTPS Email API fallback (Port 443). Important: Render Free blocks outbound SMTP ports 25/465/587;
+      # set BREVO_API_KEY or RESEND_API_KEY if deploying on Render Free and SMTP times out.
+      - key: BREVO_API_KEY
+        value: ""
+      - key: RESEND_API_KEY
+        value: ""
 
       # --- REQUIRED: Mobile OTP Provider (Message Central VerifyNow V3 - preferred) ---
       - key: SMS_PROVIDER

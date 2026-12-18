@@ -1,6 +1,7 @@
 import { config, validateStartupConfiguration } from './config.js';
 import { createDatabase } from './db/database.js';
 import { createApp } from './app.js';
+import { verifySmtpConnection } from './utils/email.js';
 
 const startupCheck = validateStartupConfiguration(config);
 if (!startupCheck.ok) {
@@ -46,6 +47,29 @@ const server = app.listen(config.port, () => {
   );
   console.log(`[STARTUP] Email OTP Provider: ${startupCheck.emailProvider}`);
   console.log(`[STARTUP] Mobile SMS OTP Provider: ${startupCheck.smsProvider}`);
+
+  const brevoPrimary =
+    Boolean(config.emailApi?.brevoApiKey) && config.emailApi?.provider !== 'smtp';
+
+  if (brevoPrimary) {
+    const sender = config.emailApi?.senderFrom || config.smtp?.from || '';
+    const senderDomain = sender.includes('@') ? sender.split('@').pop().replace(/>$/, '').toLowerCase() : 'unconfigured';
+    console.log(
+      `[STARTUP_EMAIL_DIAGNOSTIC] mode=brevo_https_api senderConfigured=${Boolean(sender && !/no-reply@awsclub\.edu/i.test(sender))} senderDomain=${senderDomain} fallbackSmtp=${Boolean(config.smtp?.host && config.smtp?.user && config.smtp?.pass)}`
+    );
+  } else if (config.smtp?.host && config.smtp?.user && config.smtp?.pass) {
+    verifySmtpConnection()
+      .then((res) => {
+        console.log(
+          `[STARTUP_SMTP_DIAGNOSTIC] status=ok host=${res.host} port=${res.port} secure=${res.secure}`
+        );
+      })
+      .catch((err) => {
+        console.warn(
+          `[STARTUP_SMTP_DIAGNOSTIC] status=failed code=${err?.code || 'SMTP_ERROR'} reason=${err?.extra?.smtpReason || 'UNKNOWN'} host=${config.smtp.host} port=${config.smtp.port} secure=${config.smtp.secure}`
+        );
+      });
+  }
 });
 
 function shutdown() {

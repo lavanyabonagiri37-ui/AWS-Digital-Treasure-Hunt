@@ -70,8 +70,13 @@ export function buildSmtpConfig(env = process.env) {
   const secure = secureEnv ? ['true', '1', 'yes'].includes(secureEnv) : port === 465;
   const user = cleanEnvValue(env.SMTP_USER);
   const rawPass = cleanEnvValue(env.SMTP_PASS);
-  const pass = host.toLowerCase() === 'smtp.gmail.com' ? rawPass.replace(/\s+/g, '') : rawPass;
-  const fromEnv = cleanEnvValue(env.SMTP_FROM);
+  const isGmailHost = ['smtp.gmail.com', 'smtp.googlemail.com'].includes(host.toLowerCase());
+  const pass = isGmailHost ? rawPass.replace(/\s+/g, '') : rawPass;
+  const rawFromEnv = cleanEnvValue(env.SMTP_FROM);
+  const isPlaceholderFrom =
+    /your-verified-sender@gmail\.com|no-reply@example\.com/i.test(rawFromEnv) ||
+    (rawFromEnv && !rawFromEnv.includes('@'));
+  const fromEnv = isPlaceholderFrom ? '' : rawFromEnv;
   const from = fromEnv || (user ? `AWS Digital Treasure Hunt <${user}>` : 'AWS Digital Treasure Hunt <no-reply@awsclub.edu>');
 
   return { host, port, secure, user, pass, from };
@@ -100,8 +105,10 @@ export const config = {
   adminSeed: buildAdminSeedConfig(process.env),
   smtp: buildSmtpConfig(process.env),
   emailApi: {
-    brevoApiKey: process.env.BREVO_API_KEY || '',
-    resendApiKey: process.env.RESEND_API_KEY || '',
+    provider: cleanEnvValue(process.env.EMAIL_PROVIDER).toLowerCase(),
+    brevoApiKey: cleanEnvValue(process.env.BREVO_API_KEY),
+    resendApiKey: cleanEnvValue(process.env.RESEND_API_KEY),
+    senderFrom: cleanEnvValue(process.env.BREVO_SENDER_EMAIL || process.env.EMAIL_FROM),
   },
   sms: {
     provider: (process.env.SMS_PROVIDER || '').trim().toLowerCase(),
@@ -179,16 +186,37 @@ export function validateStartupConfiguration(cfg = config) {
   const smtpPort = Number(cfg.smtp?.port || 587);
   const hasAnySmtp = Boolean(smtpHost || smtpUser || smtpPass);
   const hasFullSmtp = Boolean(smtpHost && smtpUser && smtpPass);
+  const explicitEmailProvider = cleanEnvValue(cfg.emailApi?.provider).toLowerCase();
+  const hasBrevo = Boolean(cfg.emailApi?.brevoApiKey);
+  const hasResend = Boolean(cfg.emailApi?.resendApiKey);
+  const resolvedSender = cleanEnvValue(cfg.emailApi?.senderFrom || cfg.smtp?.from);
 
-  if (hasFullSmtp) {
-    emailProvider = `SMTP (${smtpHost}:${smtpPort})`;
+  if (hasBrevo && (explicitEmailProvider === 'brevo' || explicitEmailProvider !== 'smtp')) {
+    emailProvider = hasFullSmtp
+      ? `BREVO_HTTP_API (HTTPS 443 primary) + SMTP (${smtpHost}:${smtpPort}) fallback`
+      : 'BREVO_HTTP_API';
+    if (!resolvedSender || /no-reply@awsclub\.edu/i.test(resolvedSender)) {
+      warnings.push(
+        'BREVO_API_KEY is set without a verified sender email; configure SMTP_FROM or BREVO_SENDER_EMAIL to a Brevo-verified sender.'
+      );
+    }
+  } else if (hasResend && (explicitEmailProvider === 'resend' || explicitEmailProvider !== 'smtp')) {
+    emailProvider = hasFullSmtp
+      ? `RESEND_HTTP_API (HTTPS 443 primary) + SMTP (${smtpHost}:${smtpPort}) fallback`
+      : 'RESEND_HTTP_API';
+  } else if (hasFullSmtp) {
+    const httpsFallback = hasBrevo
+      ? ' + BREVO_HTTP_API fallback'
+      : hasResend
+        ? ' + RESEND_HTTP_API fallback'
+        : '';
+    emailProvider = `SMTP (${smtpHost}:${smtpPort})${httpsFallback}`;
     if (smtpHost.toLowerCase() === 'smtp.gmail.com' && smtpPort === 465 && cfg.smtp?.secure === false) {
       warnings.push('Gmail SMTP on port 465 requires SMTP_SECURE=true.');
     }
-  } else if (cfg.emailApi?.brevoApiKey) {
-    emailProvider = 'BREVO_HTTP_API';
-  } else if (cfg.emailApi?.resendApiKey) {
-    emailProvider = 'RESEND_HTTP_API';
+    if (cfg.smtp?.from && !String(cfg.smtp.from).includes('@')) {
+      warnings.push('SMTP_FROM is missing a valid sender email address.');
+    }
   } else if (hasAnySmtp) {
     const missingSmtp = [
       !smtpHost ? 'SMTP_HOST' : null,

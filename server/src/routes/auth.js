@@ -157,7 +157,10 @@ function mapUniqueConstraintError(err) {
   return 'DUPLICATE_EMAIL';
 }
 
-export function createAuthRouter(db, { onOtpDispatched = null, smsFetchImpl = fetch } = {}) {
+export function createAuthRouter(
+  db,
+  { onOtpDispatched = null, smsFetchImpl = fetch, emailTransporter = null, emailFetchImpl = fetch } = {}
+) {
   const router = express.Router();
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'auth' });
 
@@ -345,16 +348,20 @@ export function createAuthRouter(db, { onOtpDispatched = null, smsFetchImpl = fe
       const origin = req.headers.origin || config.appOrigin;
       const verificationUrl = `${origin}/verify-email?token=${encodeURIComponent(rawToken)}`;
 
-      const [emailResult, mobileResult] = await Promise.allSettled([
-        sendVerificationEmail({
+      let mobileResult = null;
+      try {
+        await sendVerificationEmail({
           toEmail: normalizedEmail,
           fullName: parsed.fullName,
           participantCode,
           verificationUrl,
           verificationCode: emailOtp,
           onOtpDispatched,
-        }),
-        sendMobileOtpSms({
+          transporter: emailTransporter,
+          fetchImpl: emailFetchImpl,
+        });
+
+        mobileResult = await sendMobileOtpSms({
           toMobile: normalizedMobile,
           toEmail: normalizedEmail,
           fullName: parsed.fullName,
@@ -362,24 +369,19 @@ export function createAuthRouter(db, { onOtpDispatched = null, smsFetchImpl = fe
           otpCode: mobileOtp,
           onOtpDispatched,
           fetchImpl: smsFetchImpl,
-        }),
-      ]);
-
-      if (emailResult.status === 'rejected' || mobileResult.status === 'rejected') {
+        });
+      } catch (deliveryErr) {
         await db.run(
           'DELETE FROM participants WHERE id = ? AND email_verified = 0 AND mobile_verified = 0',
           txOutcome.participantId
         );
-
-        const failureErr =
-          emailResult.status === 'rejected' ? emailResult.reason : mobileResult.reason;
-        throw failureErr;
+        throw deliveryErr;
       }
 
-      if (mobileResult.value?.verificationId) {
+      if (mobileResult?.verificationId) {
         await db.run(
           'UPDATE participants SET mobile_otp_hash = ?, updated_at = ? WHERE id = ?',
-          encryptSecret(mobileResult.value.verificationId, config.sessionSecret),
+          encryptSecret(mobileResult.verificationId, config.sessionSecret),
           Date.now(),
           txOutcome.participantId
         );
@@ -733,6 +735,8 @@ export function createAuthRouter(db, { onOtpDispatched = null, smsFetchImpl = fe
         verificationUrl,
         verificationCode: emailOtp,
         onOtpDispatched,
+        transporter: emailTransporter,
+        fetchImpl: emailFetchImpl,
       });
 
       await db.run(

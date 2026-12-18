@@ -13,7 +13,13 @@ import { createQuizRouter } from './routes/quiz.js';
 import { createExamEventsHub } from './services/examEventsHub.js';
 import { AppError } from './services/quizEngine.js';
 
-export function createApp({ db: rawOrAdaptedDb, onOtpDispatched = null, smsFetchImpl = undefined }) {
+export function createApp({
+  db: rawOrAdaptedDb,
+  onOtpDispatched = null,
+  smsFetchImpl = undefined,
+  emailTransporter = null,
+  emailFetchImpl = undefined,
+}) {
   const db =
     typeof rawOrAdaptedDb?.get === 'function' ? rawOrAdaptedDb : wrapSqliteDatabase(rawOrAdaptedDb);
   const examEventsHub = createExamEventsHub();
@@ -93,7 +99,7 @@ export function createApp({ db: rawOrAdaptedDb, onOtpDispatched = null, smsFetch
     }
   });
 
-  app.use('/api/auth', createAuthRouter(db, { onOtpDispatched, smsFetchImpl }));
+  app.use('/api/auth', createAuthRouter(db, { onOtpDispatched, smsFetchImpl, emailTransporter, emailFetchImpl }));
   app.use('/api/quiz', createQuizRouter(db, examEventsHub));
   app.use('/api/admin', createAdminRouter(db, examEventsHub));
 
