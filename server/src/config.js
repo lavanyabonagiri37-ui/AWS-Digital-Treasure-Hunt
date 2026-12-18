@@ -34,6 +34,31 @@ loadEnvFile(path.join(ROOT_DIR, '.env'));
 const nodeEnv = cleanEnvValue(process.env.NODE_ENV) || 'development';
 const isProd = nodeEnv === 'production';
 
+export const DEFAULT_ADMIN_PASSWORD = 'ChangeMe!AwsHunt2026';
+
+/**
+ * Normalize administrator seed/sync credentials from environment variables.
+ */
+export function buildAdminSeedConfig(env = process.env) {
+  const rawUsername = cleanEnvValue(env.ADMIN_USERNAME);
+  const rawEmail = cleanEnvValue(env.ADMIN_EMAIL);
+  const rawFullName = cleanEnvValue(env.ADMIN_FULL_NAME);
+  const rawPassword = cleanEnvValue(env.ADMIN_PASSWORD);
+  const syncEnv = cleanEnvValue(env.ADMIN_SYNC_CREDENTIALS).toLowerCase();
+
+  return {
+    username: (rawUsername || 'cloudadmin').toLowerCase(),
+    email: (rawEmail || 'admin@awsclub.edu').toLowerCase(),
+    fullName: rawFullName || 'AWS Club Lead Admin',
+    password: rawPassword || DEFAULT_ADMIN_PASSWORD,
+    syncFromEnv: syncEnv !== 'false',
+    hasExplicitUsername: Boolean(rawUsername),
+    hasExplicitEmail: Boolean(rawEmail),
+    hasExplicitFullName: Boolean(rawFullName),
+    hasExplicitPassword: Boolean(rawPassword),
+  };
+}
+
 /**
  * Build normalized SMTP configuration (supports Gmail App Passwords with spaces and port 465 SSL defaults).
  */
@@ -61,8 +86,8 @@ export const config = {
   databaseUrl: cleanEnvValue(process.env.DATABASE_URL),
   pgSsl: cleanEnvValue(process.env.PG_SSL).toLowerCase() !== 'false',
   dbPath: path.resolve(ROOT_DIR, process.env.DB_PATH || './data/treasure-hunt.db'),
-  sessionSecret: process.env.SESSION_SECRET || 'dev-only-treasure-hunt-session-secret-change-in-prod',
-  cookieSecure: process.env.COOKIE_SECURE === 'true' || isProd,
+  sessionSecret: cleanEnvValue(process.env.SESSION_SECRET) || 'dev-only-treasure-hunt-session-secret-change-in-prod',
+  cookieSecure: cleanEnvValue(process.env.COOKIE_SECURE).toLowerCase() === 'true' || isProd,
   participantSessionTtlMs: 24 * 60 * 60 * 1000,
   adminSessionTtlMs: 12 * 60 * 60 * 1000,
   verificationTtlMs: 15 * 60 * 1000,
@@ -72,12 +97,7 @@ export const config = {
   quizTotalQuestions: 10,
   defaultQuestionDurationSeconds: 30,
   defaultMaxViolations: 3,
-  adminSeed: {
-    username: process.env.ADMIN_USERNAME || 'cloudadmin',
-    email: process.env.ADMIN_EMAIL || 'admin@awsclub.edu',
-    fullName: process.env.ADMIN_FULL_NAME || 'AWS Club Lead Admin',
-    password: process.env.ADMIN_PASSWORD || 'ChangeMe!AwsHunt2026',
-  },
+  adminSeed: buildAdminSeedConfig(process.env),
   smtp: buildSmtpConfig(process.env),
   emailApi: {
     brevoApiKey: process.env.BREVO_API_KEY || '',

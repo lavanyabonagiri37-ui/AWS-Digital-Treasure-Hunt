@@ -1,6 +1,7 @@
-import { config } from '../config.js';
-import { hashPassword } from '../utils/crypto.js';
-import { createDatabase } from './database.js';
+import { DEFAULT_ADMIN_PASSWORD, config } from '../config.js';
+import { hashPassword, verifyPassword } from '../utils/crypto.js';
+import { cleanEnvValue } from './pgConnection.js';
+import { createDatabase, withTransaction } from './database.js';
 
 export const DEFAULT_QUESTIONS = [
   // 1. AWS Cloud Fundamentals
@@ -284,6 +285,160 @@ export const DEFAULT_QUESTIONS = [
   },
 ];
 
+/**
+ * Seed the primary administrator on an empty database, or safely synchronize the primary
+ * administrator account with explicitly configured environment variables without creating
+ * duplicates, modifying participant records, or logging passwords/hashes.
+ */
+export async function syncConfiguredAdministrator(
+  db,
+  { adminSeed = config.adminSeed, forceSync = false, log = console.log } = {}
+) {
+  const now = Date.now();
+  const targetUsername = cleanEnvValue(adminSeed?.username).toLowerCase() || 'cloudadmin';
+  const targetEmail = cleanEnvValue(adminSeed?.email).toLowerCase() || 'admin@awsclub.edu';
+  const targetFullName = cleanEnvValue(adminSeed?.fullName) || 'AWS Club Lead Admin';
+  const targetPassword = cleanEnvValue(adminSeed?.password) || DEFAULT_ADMIN_PASSWORD;
+
+  const hasExplicitUsername = Boolean(
+    adminSeed?.hasExplicitUsername ?? targetUsername !== 'cloudadmin'
+  );
+  const hasExplicitEmail = Boolean(
+    adminSeed?.hasExplicitEmail ?? targetEmail !== 'admin@awsclub.edu'
+  );
+  const hasExplicitFullName = Boolean(
+    adminSeed?.hasExplicitFullName ?? targetFullName !== 'AWS Club Lead Admin'
+  );
+  const hasExplicitPassword = Boolean(
+    adminSeed?.hasExplicitPassword ?? (forceSync || targetPassword !== DEFAULT_ADMIN_PASSWORD)
+  );
+
+  const admins = await db.all(
+    'SELECT id, username, email, full_name, password_hash, role FROM administrators ORDER BY id ASC'
+  );
+
+  if (admins.length === 0) {
+    const info = await db.run(
+      `INSERT INTO administrators (username, email, full_name, password_hash, role, created_at)
+       VALUES (?, ?, ?, ?, 'SUPER_ADMIN', ?)`,
+      targetUsername,
+      targetEmail,
+      targetFullName,
+      hashPassword(targetPassword),
+      now
+    );
+    return {
+      action: 'created',
+      adminId: info.lastInsertRowid ?? null,
+      updatedFields: ['username', 'email', 'full_name', 'password_hash'],
+    };
+  }
+
+  if (!forceSync && adminSeed?.syncFromEnv === false) {
+    return { action: 'skipped', reason: 'SYNC_DISABLED', updatedFields: [] };
+  }
+
+  let targetAdmin = admins.find(
+    (a) =>
+      String(a.username || '').trim().toLowerCase() === targetUsername ||
+      String(a.email || '').trim().toLowerCase() === targetEmail
+  );
+
+  if (!targetAdmin && admins.length === 1) {
+    targetAdmin = admins[0];
+  } else if (!targetAdmin && admins.length > 1 && forceSync) {
+    targetAdmin = admins.find((a) => a.role === 'SUPER_ADMIN') || admins[0];
+  }
+
+  if (!targetAdmin) {
+    return { action: 'skipped', reason: 'NO_MATCHING_ADMIN', updatedFields: [] };
+  }
+
+  const currentUsername = String(targetAdmin.username || '').trim().toLowerCase();
+  const currentEmail = String(targetAdmin.email || '').trim().toLowerCase();
+  const usernameTakenByOther = admins.some(
+    (a) => a.id !== targetAdmin.id && String(a.username || '').trim().toLowerCase() === targetUsername
+  );
+  const emailTakenByOther = admins.some(
+    (a) => a.id !== targetAdmin.id && String(a.email || '').trim().toLowerCase() === targetEmail
+  );
+
+  const shouldUpdateUsername =
+    !usernameTakenByOther &&
+    (forceSync || hasExplicitUsername || targetAdmin.username !== currentUsername) &&
+    targetAdmin.username !== targetUsername;
+
+  const shouldUpdateEmail =
+    !emailTakenByOther &&
+    (forceSync || hasExplicitEmail || targetAdmin.email !== currentEmail) &&
+    targetAdmin.email !== targetEmail;
+
+  const shouldUpdateFullName =
+    (forceSync || hasExplicitFullName) && targetAdmin.full_name !== targetFullName;
+
+  const passwordMatches = verifyPassword(targetPassword, targetAdmin.password_hash);
+  // Never automatically downgrade an existing admin password back to the default template password
+  const allowPasswordUpdate = forceSync || (hasExplicitPassword && targetPassword !== DEFAULT_ADMIN_PASSWORD);
+  const shouldUpdatePassword = allowPasswordUpdate && !passwordMatches;
+
+  const setClauses = [];
+  const params = [];
+  const updatedFields = [];
+
+  if (shouldUpdateUsername) {
+    setClauses.push('username = ?');
+    params.push(targetUsername);
+    updatedFields.push('username');
+  }
+  if (shouldUpdateEmail) {
+    setClauses.push('email = ?');
+    params.push(targetEmail);
+    updatedFields.push('email');
+  }
+  if (shouldUpdateFullName) {
+    setClauses.push('full_name = ?');
+    params.push(targetFullName);
+    updatedFields.push('full_name');
+  }
+  if (shouldUpdatePassword) {
+    setClauses.push('password_hash = ?');
+    params.push(hashPassword(targetPassword));
+    updatedFields.push('password');
+  }
+
+  if (setClauses.length === 0) {
+    return { action: 'unchanged', adminId: targetAdmin.id, updatedFields: [] };
+  }
+
+  await withTransaction(db, async (tx) => {
+    await tx.run(
+      `UPDATE administrators SET ${setClauses.join(', ')} WHERE id = ?`,
+      ...params,
+      targetAdmin.id
+    );
+    if (shouldUpdatePassword) {
+      await tx.run(
+        `UPDATE sessions SET revoked_at = ?
+         WHERE subject_type = 'ADMIN' AND subject_id = ? AND revoked_at IS NULL`,
+        now,
+        targetAdmin.id
+      );
+    }
+  });
+
+  if (typeof log === 'function') {
+    log(
+      `[ADMIN_SYNC] Synchronized administrator #${targetAdmin.id} (updated: ${updatedFields.join(', ')}) without modifying participant records.`
+    );
+  }
+
+  return {
+    action: 'updated',
+    adminId: targetAdmin.id,
+    updatedFields,
+  };
+}
+
 export async function ensureSeeded(db) {
   const now = Date.now();
 
@@ -304,19 +459,8 @@ export async function ensureSeeded(db) {
     );
   }
 
-  // 2. Ensure default administrator exists
-  const existingAdmin = await db.get('SELECT id FROM administrators LIMIT 1');
-  if (!existingAdmin) {
-    await db.run(
-      `INSERT INTO administrators (username, email, full_name, password_hash, role, created_at)
-       VALUES (?, ?, ?, ?, 'SUPER_ADMIN', ?)`,
-      config.adminSeed.username.trim().toLowerCase(),
-      config.adminSeed.email.trim().toLowerCase(),
-      config.adminSeed.fullName,
-      hashPassword(config.adminSeed.password),
-      now
-    );
-  }
+  // 2. Ensure and safely synchronize configured primary administrator without creating duplicates
+  await syncConfiguredAdministrator(db, { adminSeed: config.adminSeed });
 
   // 3. Seed questions if quiz_questions is empty
   const questionCount = (await db.get('SELECT COUNT(*) AS cnt FROM quiz_questions')).cnt;

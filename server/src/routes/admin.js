@@ -116,7 +116,7 @@ export function createAdminRouter(db, examEventsHub = null) {
       const parsed = adminLoginSchema.parse(req.body);
       const lookup = parsed.username.trim().toLowerCase();
       const admin = await db.get(
-        'SELECT * FROM administrators WHERE username = ? OR email = ?',
+        'SELECT * FROM administrators WHERE LOWER(TRIM(username)) = ? OR LOWER(TRIM(email)) = ?',
         lookup,
         lookup
       );

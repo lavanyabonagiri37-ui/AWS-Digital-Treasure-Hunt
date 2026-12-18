@@ -10,6 +10,7 @@
     "build": "npm --prefix client run build",
     "start": "NODE_ENV=production node server/src/index.js",
     "seed": "node server/src/db/seed.js",
+    "admin:sync": "node server/src/db/syncAdmin.js",
     "migrate": "node server/src/db/runMigrations.js",
     "migrate:pg": "node server/src/db/migrateFromSqlite.js",
     "test": "node --test server/tests/*.test.js"

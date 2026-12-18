@@ -181,3 +181,6 @@ After Render marks the deploy **Live**:
 - **Cookies not sticking after Login**: Ensure `APP_ORIGIN` matches the exact `https://` URL (no trailing `/`), `TRUST_PROXY=true`, and `COOKIE_SECURE=true`.
 - **`[STARTUP_CONFIG_WARN] Email SMTP configuration is incomplete` / `503 SMTP_CONFIG_INCOMPLETE`**: In Render Environment Variables, set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER=<your-gmail>`, `SMTP_PASS=<16-char-google-app-password>`, and `SMTP_FROM=<your-gmail>`. Do not leave `sync: false` fields blank.
 - **`503 SMS_NOT_CONFIGURED` / `SMS_AUTH_FAILED`**: Ensure `SMS_PROVIDER=messagecentral`, `MESSAGECENTRAL_CUSTOMER_ID`, and a valid `MESSAGECENTRAL_AUTH_TOKEN` (or `MESSAGECENTRAL_AUTH_KEY` + `MESSAGECENTRAL_EMAIL`) are set in Render Environment Variables and redeploy.
+- **`Invalid administrator credentials.` on `/admin/login`**:
+  1. Verify `ADMIN_USERNAME`, `ADMIN_EMAIL`, `ADMIN_FULL_NAME`, and `ADMIN_PASSWORD` in Render Environment Variables have no unintended quotes or extra spaces.
+  2. On server startup, `ensureSeeded` automatically synchronizes the primary `administrators` row in Supabase PostgreSQL with explicit `ADMIN_*` environment variables (in-place, without duplicating admins or touching participant data). You can also run `npm run admin:sync` explicitly in the Render Shell.
